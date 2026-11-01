@@ -2849,6 +2849,10 @@ fn exec_wm<A: Adapter>(ctx: &mut ExecCtx<A>, actions: &[WmAction]) -> (Reply, Ve
                 // it through.
                 break 'actions;
             }
+            WmAction::Spawn(_) | WmAction::Respawn(_) => {
+                // The compositor starts the process (`bsp-compositor`
+                // `spawn::supervised`) and turns a failure into the reply.
+            }
         }
     }
 

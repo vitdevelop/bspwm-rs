@@ -6,7 +6,7 @@
 #   cd packaging/arch && makepkg -si
 #
 pkgname=bspwm-rs-git
-pkgver=0.1.0.r24.gf9e6773
+pkgver=0.1.0.r24.gb430cda
 pkgrel=1
 pkgdesc='A Wayland compositor that behaves like bspwm (Rust, Smithay)'
 arch=(x86_64)
@@ -34,7 +34,8 @@ optdepends=(
 )
 provides=(bspwm-rs)
 conflicts=(bspwm-rs)
-options=(!lto)
+# !strip/!debug: keep the symbols and line tables a panic backtrace needs.
+options=(!lto !strip !debug)
 
 _root() { cd "$startdir/../.." && pwd; }
 

@@ -126,7 +126,7 @@ pub struct Protocols<Bd: Backend + 'static> {
     /// The `zwlr_output_power_manager_v1` global.
     pub _output_power_global: smithay::reexports::wayland_server::backend::GlobalId,
     /// `xwayland_shell_v1`: how Xwayland tells us which Wayland surface is which X11 window.
-    pub _xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState,
+    pub xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState,
     /// The surface whose pointer constraint is currently active (`crate::constraints`).
     pub constrained: Option<WlSurface>,
     /// `zwp_relative_pointer_manager_v1`.
@@ -175,7 +175,7 @@ impl<Bd: Backend + 'static> Protocols<Bd> {
             workspaces: crate::workspaces::Workspaces::default(),
             gamma: crate::gamma::Gamma::default(),
             constrained: None,
-            _xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState::new::<State<Bd>>(display),
+            xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState::new::<State<Bd>>(display),
             output_power: crate::output_power::OutputPower::default(),
             _output_power_global: display.create_global::<State<Bd>, wayland_protocols_wlr::output_power_management::v1::server::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1, _>(1, ()),
             ext_capture: crate::ext_capture::ExtCapture::default(),

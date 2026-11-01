@@ -10,8 +10,9 @@
 //! - `xdg_dialog_v1`: a modal dialog is floated (bspwm's own answer to
 //!   dialogs is the `state=floating` rule).
 //! - `xdg_foreign_v2`: parent/child links between toplevels of different clients.
-//! - `xdg_toplevel_icon_v1`, `xdg_toplevel_tag_v1`: accepted and kept on
-//!   the surface; bspwm draws no titles or icons, so nothing shows them.
+//! - `xdg_toplevel_tag_v1`: tags are logged; bspwm draws no titles, so
+//!   nothing shows them. (`xdg_toplevel_icon_v1` has its own handler,
+//!   `crate::toplevel_icon`.)
 //! - `xdg_system_bell_v1`: rung bells are logged.
 //! - `zwp_xwayland_keyboard_grab_v1`: X11 programs (VNC/remote desktop
 //!   viewers) that must see every key.
@@ -34,7 +35,6 @@ use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::tablet_manager::TabletManagerState;
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use smithay::wayland::xdg_system_bell::{XdgSystemBellHandler, XdgSystemBellState};
-use smithay::wayland::xdg_toplevel_icon::{XdgToplevelIconHandler, XdgToplevelIconManager};
 use smithay::wayland::xdg_toplevel_tag::{XdgToplevelTagHandler, XdgToplevelTagManager};
 use smithay::wayland::xwayland_keyboard_grab::{XWaylandKeyboardGrabHandler, XWaylandKeyboardGrabState};
 
@@ -47,7 +47,6 @@ pub struct Extras {
     _commit_timing: CommitTimingManagerState,
     _dialog: XdgDialogState,
     foreign: XdgForeignState,
-    _icon: XdgToplevelIconManager,
     _tag: XdgToplevelTagManager,
     _bell: XdgSystemBellState,
     _keyboard_grab: XWaylandKeyboardGrabState,
@@ -60,18 +59,13 @@ pub struct Extras {
 impl Extras {
     /// Creates every global on `display`.
     pub fn new<Bd: Backend + 'static>(display: &DisplayHandle) -> Self {
-        let mut icon = XdgToplevelIconManager::new::<State<Bd>>(display);
-        // Sizes a client should offer icons in (a taskbar's typical sizes).
-        for size in [16, 32, 48, 64] {
-            icon.add_icon_size(size);
-        }
+        crate::toplevel_icon::init::<Bd>(display);
         Self {
             _alpha: AlphaModifierState::new::<State<Bd>>(display),
             _fifo: FifoManagerState::new::<State<Bd>>(display),
             _commit_timing: CommitTimingManagerState::new::<State<Bd>>(display),
             _dialog: XdgDialogState::new::<State<Bd>>(display),
             foreign: XdgForeignState::new::<State<Bd>>(display),
-            _icon: icon,
             _tag: XdgToplevelTagManager::new::<State<Bd>>(display),
             _bell: XdgSystemBellState::new::<State<Bd>>(display),
             _keyboard_grab: XWaylandKeyboardGrabState::new::<State<Bd>>(display),
@@ -156,11 +150,12 @@ fn primary_output<Bd: Backend + 'static>(state: &State<Bd>, window: &smithay::de
     best.map(|(_, o)| o)
 }
 
-/// Ends a frame on `output`: sends frame callbacks to every window and
-/// layer surface, then releases their pacing barriers — the next FIFO
-/// commit of each may proceed, and commit-timed content due by now is
-/// applied. Runs for empty frames too: a client that committed without
-/// visible damage still waits on the callback to draw its next frame.
+/// Ends a frame on `output`: sends frame callbacks to every window, layer
+/// surface and (if `output` is locked) its lock surface, then releases their
+/// pacing barriers — the next FIFO commit of each may proceed, and
+/// commit-timed content due by now is applied. Runs for empty frames too: a
+/// client that committed without visible damage still waits on the callback
+/// to draw its next frame.
 pub fn finish_frame<Bd: Backend + 'static>(state: &mut State<Bd>, output: &smithay::output::Output) {
     let now = state.start_time.elapsed();
     // A window on this output is paced by it: a callback every frame. Every other
@@ -191,6 +186,7 @@ pub fn finish_frame<Bd: Backend + 'static>(state: &mut State<Bd>, output: &smith
         window.send_frame(output, now, Some(throttle), |_, _| here.then(|| output.clone()));
     }
     crate::layers::send_frames(output, now);
+    crate::session_lock::send_frames(output, now);
     release_barriers(state, true);
 }
 
@@ -231,6 +227,7 @@ pub fn periodic_syncs<Bd: Backend + 'static>(state: &mut State<Bd>) {
         return;
     }
     state.last_periodic_sync = Some(now);
+    crate::spawn::reap_exited(state);
     crate::taskbar::sync(state);
     crate::workspaces::sync(state);
     crate::output_management::sync(state);
@@ -335,9 +332,6 @@ impl<Bd: Backend + 'static> XdgForeignHandler for State<Bd> {
     }
 }
 smithay::delegate_xdg_foreign!(@<Bd: Backend + 'static> State<Bd>);
-
-impl<Bd: Backend + 'static> XdgToplevelIconHandler for State<Bd> {}
-smithay::delegate_xdg_toplevel_icon!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> XdgToplevelTagHandler for State<Bd> {
     fn set_tag(&mut self, _toplevel: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel, tag: String) {

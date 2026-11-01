@@ -242,6 +242,11 @@ fn bool_str(b: bool) -> String {
 /// (`crate::bspwmrc::run`, `crate::hotkeys::reload`, the same as
 /// `SIGUSR1` does for the latter) — without disturbing any mapped
 /// client or `bsp-core` state.
+///
+/// `bspc wm --spawn`/`--respawn` (`WmAction::Spawn`/`Respawn`) are handled
+/// the same way, for the same reason: `exec_wm` cannot fork a process
+/// itself, so `crate::spawn::supervised` does it here instead, once
+/// `exec_wm` has confirmed the command otherwise succeeded.
 pub(crate) fn execute_and_broadcast<Bd: Backend + 'static>(state: &mut State<Bd>, command: &Command) -> Reply {
     let focus_before = crate::input::focus_key(state);
     // What `pointed` refers to for this command.
@@ -279,9 +284,16 @@ pub(crate) fn execute_and_broadcast<Bd: Backend + 'static>(state: &mut State<Bd>
     state.subscribers.broadcast_report(&report);
     state.backend_data.queue_redraw();
 
-    if matches!(reply, Reply::Ok(_)) && requests_restart(command) {
-        crate::bspwmrc::run();
-        crate::hotkeys::reload(state);
+    if matches!(reply, Reply::Ok(_)) {
+        if requests_restart(command) {
+            crate::bspwmrc::run();
+            crate::hotkeys::reload(state);
+        }
+        for (spec, force) in requested_spawns(command) {
+            if let Err(msg) = crate::spawn::supervised(state, spec.name.as_deref(), &spec.argv, force) {
+                reply = Reply::Fail(msg);
+            }
+        }
     }
 
     reply
@@ -499,6 +511,19 @@ pub(crate) fn apply_hardware_now<Bd: Backend + 'static>(state: &mut State<Bd>) -
 /// Whether `command` is `wm -r`.
 fn requests_restart(command: &Command) -> bool {
     matches!(command, Command::Wm(actions) if actions.contains(&bsp_ipc::command::WmAction::Restart))
+}
+
+/// Every `wm --spawn` (`false`) and `--respawn` (`true`) in `command`.
+fn requested_spawns(command: &Command) -> impl Iterator<Item = (&bsp_ipc::command::SpawnSpec, bool)> {
+    let actions: &[bsp_ipc::command::WmAction] = match command {
+        Command::Wm(actions) => actions,
+        _ => &[],
+    };
+    actions.iter().filter_map(|a| match a {
+        bsp_ipc::command::WmAction::Spawn(spec) => Some((spec, false)),
+        bsp_ipc::command::WmAction::Respawn(spec) => Some((spec, true)),
+        _ => None,
+    })
 }
 
 /// Sends `reply` but deliberately leaves the connection in `slot`: every

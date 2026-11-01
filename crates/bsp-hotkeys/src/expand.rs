@@ -11,6 +11,14 @@
 
 use crate::token::get_token;
 
+/// The most pairs one binding expands to. sxhkd has no limit, but the
+/// count is the product of every `{}` group's size, so a handful of groups
+/// (ten `{1-9}` are 3.5 billion) would hang the compositor while it loads
+/// the sxhkdrc. Real bindings stay far below this
+/// (`super + {_,shift + ,ctrl + ,alt + }{1-9,0}` is 40); the rest of a
+/// larger expansion is dropped, like a binding that fails to parse.
+pub const MAX_EXPANSIONS: usize = 1024;
+
 /// One fully expanded (chain, command) pair, ready for a chord parser
 /// (not yet implemented, `docs/bsp-hotkeys.md`'s `binding` module).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +33,8 @@ pub struct ExpandedBinding {
 /// two expansions index for index (bspwm: `process_hotkey()`'s loop
 /// calls `render_next()` on both sides once per iteration, not as an
 /// independent cross product between them). A side with no `{}` at all
-/// stays constant across every emitted pair.
+/// stays constant across every emitted pair. Stops after
+/// [`MAX_EXPANSIONS`] pairs.
 pub fn expand(chain: &str, command: &str) -> Vec<ExpandedBinding> {
     let mut chain_chunks = extract_chunks(chain);
     let mut command_chunks = extract_chunks(command);
@@ -51,7 +60,7 @@ pub fn expand(chain: &str, command: &str) -> Vec<ExpandedBinding> {
     loop {
         let chain_ready = chain_const.is_some() || !current_chain.is_empty();
         let command_ready = command_const.is_some() || !current_command.is_empty();
-        if !chain_ready || !command_ready {
+        if !chain_ready || !command_ready || bindings.len() >= MAX_EXPANSIONS {
             break;
         }
         bindings.push(ExpandedBinding {
@@ -366,6 +375,14 @@ mod tests {
     fn both_sides_constant_yields_exactly_one_pair() {
         let out = expand("super + w", "firefox");
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_huge_expansion_stops_at_the_cap() {
+        let chain = "super + {1-9}{1-9}{1-9}{1-9}{1-9}{1-9}{1-9}{1-9}{1-9}{1-9}";
+        let out = expand(chain, "true");
+        assert_eq!(out.len(), MAX_EXPANSIONS);
+        assert_eq!(out[0].chain, "super + 1111111111");
     }
 
     #[test]

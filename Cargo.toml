@@ -18,4 +18,6 @@ repository = "https://github.com/vitdevelop/bspwm-rs"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = true
+# File and line in a panic backtrace (`bsp-compositor` main's panic hook); full
+# debug info would only make the binary bigger.
+debug = "line-tables-only"

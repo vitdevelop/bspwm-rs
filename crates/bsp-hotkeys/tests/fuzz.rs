@@ -33,7 +33,7 @@ proptest! {
 
     #[test]
     fn expand_never_panics(chain in arb_text(), cmd in arb_text()) {
-        let _ = expand::expand(&chain, &cmd);
+        prop_assert!(expand::expand(&chain, &cmd).len() <= expand::MAX_EXPANSIONS);
     }
 
     #[test]

@@ -69,7 +69,8 @@ Chord parsing resolves keysym *names* via `xkbcommon::xkb::keysym_from_name` (sx
 | Function | Signature | Behavior |
 | --- | --- | --- |
 | `lexer::parse` | `fn(&str) -> Vec<RawBinding>` | Groups a whole sxhkdrc file's lines into raw (chain, command) pairs, before expansion |
-| `expand::expand` | `fn(&str, &str) -> Vec<ExpandedBinding>` | Expands every `{}`/range sequence in one raw pair, zipping the chain and command sides index for index |
+| `expand::expand` | `fn(&str, &str) -> Vec<ExpandedBinding>` | Expands every `{}`/range sequence in one raw pair, zipping the chain and command sides index for index. Stops after `MAX_EXPANSIONS` (1024) pairs |
+| `expand::MAX_EXPANSIONS` | `usize` | The cap on pairs per binding. Not in sxhkd: the count is the product of every group's size, so ten `{1-9}` groups (3.5 billion pairs) hung loading, and the `expand_never_panics` fuzz test could run for minutes on such a random seed. Real bindings are tens of pairs |
 | `binding::parse_chain` | `fn(&str) -> Result<Vec<Chord>, UnknownName>` | Parses an expanded chain string into its chords: modifiers, keysym/button, press/release/replay/lock-chain |
 | `Modifier::canonical` | `fn(self) -> Modifier` | Collapses `Alt`/`Super`/`ModeSwitch` onto the real `Mod1`/`Mod4`/`Mod5` bit they name, for comparing a chord's modifiers against a live held set resolved either way |
 | `Matcher::new` | `fn(Vec<Vec<Chord>>) -> Matcher` | Builds a matcher over every configured chain |

@@ -274,6 +274,18 @@ pub(crate) fn sync_keyboard_focus<Bd: Backend + 'static>(state: &mut State<Bd>) 
         return;
     };
     let current = keyboard.current_focus();
+    if state.protocols.session_lock.locked {
+        // Locked: only the lock surface may have the keyboard. Anything that
+        // moved it (a window mapped behind the lock, an app activating itself)
+        // is undone here; a window closing after taking it left it on nothing,
+        // and swaylock never got another key.
+        let wanted = crate::session_lock::keyboard_target(state);
+        if wanted.is_some() && wanted != current {
+            tracing::info!("keyboard focus returns to the lock surface");
+            keyboard.set_focus(state, wanted, SERIAL_COUNTER.next_serial());
+        }
+        return;
+    }
     if let Some(surface) = current.as_ref().and_then(|t| t.wl_surface()) {
         // A destroyed surface owns nothing: without the `alive()` check a
         // closed launcher kept the keyboard for good.
@@ -284,10 +296,6 @@ pub(crate) fn sync_keyboard_focus<Bd: Backend + 'static>(state: &mut State<Bd>) 
             // waybar does not keep it: focus returns to the tree's.
             return;
         }
-    }
-    if state.protocols.session_lock.locked {
-        // Locked: the lock surface owns the keyboard (set when it was made).
-        return;
     }
     // A desktop with windows but no focused node (its focus was cleared)
     // gets its most recent window back.
@@ -590,6 +598,12 @@ pub(crate) fn set_focus<Bd: Backend + 'static>(
     let Some(keyboard) = state.seat.get_keyboard() else {
         return;
     };
+    // Locked: the node is focused in the tree, but the keyboard stays with
+    // the lock surface; `sync_keyboard_focus` gives the window it after unlock.
+    if state.protocols.session_lock.locked {
+        sync_keyboard_focus(state);
+        return;
+    }
     keyboard.set_focus(state, crate::focus::focus_target_of(&window), serial);
 }
 
@@ -611,6 +625,11 @@ pub fn focus_node<Bd: Backend + 'static>(state: &mut State<Bd>, mi: usize, di: u
     let Some(keyboard) = state.seat.get_keyboard() else {
         return;
     };
+    // Locked: a window mapped behind the lock must not take the keyboard.
+    if state.protocols.session_lock.locked {
+        sync_keyboard_focus(state);
+        return;
+    }
     keyboard.set_focus(state, crate::focus::focus_target_of(&window), serial);
 }
 

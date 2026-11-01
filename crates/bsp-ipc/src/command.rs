@@ -1573,6 +1573,24 @@ pub enum WmAction {
     RecordHistory(bool),
     /// `-r`, `--restart`.
     Restart,
+    /// `--spawn [--name NAME] PROGRAM [ARGS...]`: no bspwm equivalent (bspwm
+    /// has no autostart of its own). Runs the program as a child of the
+    /// compositor, so it dies with it. While a child of the same name (`NAME`,
+    /// else the program's file name) is alive, the same argv does nothing and a
+    /// different argv replaces it.
+    Spawn(SpawnSpec),
+    /// `--respawn`: like `Spawn`, but a running child of the same name is
+    /// always replaced.
+    Respawn(SpawnSpec),
+}
+
+/// What `wm --spawn`/`--respawn` runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnSpec {
+    /// `--name NAME`: tells apart two children of the same program.
+    pub name: Option<String>,
+    /// The program and its arguments; never empty.
+    pub argv: Vec<String>,
 }
 
 /// Parses `wm COMMANDS`.
@@ -1617,6 +1635,19 @@ pub fn parse_wm(args: &[String]) -> Result<Command, ParseError> {
                 WmAction::RecordHistory(b)
             }
             "-r" | "--restart" => WmAction::Restart,
+            "--spawn" | "--respawn" => {
+                let mut name = None;
+                if args.get(i).map(String::as_str) == Some("--name") {
+                    i += 1;
+                    name = Some(take_str(args, &mut i, "wm", "--name")?);
+                }
+                let spec = SpawnSpec { name, argv: take_rest(args, &mut i, "wm", flag)? };
+                if flag == "--spawn" {
+                    WmAction::Spawn(spec)
+                } else {
+                    WmAction::Respawn(spec)
+                }
+            }
             other => return Err(ParseError::unknown_command("wm", other)),
         };
         actions.push(action);
@@ -2307,5 +2338,31 @@ mod tests {
     fn unknown_domain_is_rejected() {
         let err = parse(&args("bogus")).unwrap_err();
         assert!(err.message.contains("Unknown domain"));
+    }
+
+    #[test]
+    fn wm_spawn_takes_the_rest_of_the_line_as_argv() {
+        let cmd = parse(&args("wm --spawn waybar -c config.jsonc --name x")).unwrap();
+        assert_eq!(
+            cmd,
+            Command::Wm(vec![WmAction::Spawn(SpawnSpec { name: None, argv: args("waybar -c config.jsonc --name x") })])
+        );
+    }
+
+    #[test]
+    fn wm_spawn_name_comes_before_the_program() {
+        let cmd = parse(&args("wm --respawn --name left swaybg -o DP-1")).unwrap();
+        assert_eq!(
+            cmd,
+            Command::Wm(vec![WmAction::Respawn(SpawnSpec { name: Some("left".to_string()), argv: args("swaybg -o DP-1") })])
+        );
+    }
+
+    #[test]
+    fn wm_spawn_with_no_program_is_rejected() {
+        for line in ["wm --spawn", "wm --spawn --name x", "wm --respawn --name"] {
+            let err = parse(&args(line)).unwrap_err();
+            assert!(err.message.contains("Not enough arguments"), "{line}: {}", err.message);
+        }
     }
 }

@@ -8,13 +8,13 @@
 //!              [--fractional] [--single-pixel] [--lock-pointer] [--lock SECS]
 //!              [--presentation] [--tearing] [--text-input] [--exit-after SECS]
 //!              [--modal] [--alpha PERCENT] [--fifo] [--commit-timing] [--tag T]
-//!              [--icon NAME] [--bell] [--export] [--drag] [--gestures] [--tablet]
+//!              [--icon NAME] [--icon-buffer] [--bell] [--export] [--drag] [--gestures] [--tablet]
 //! ```
 //!
 //! It maps a toplevel showing a solid colour (a 64×64 shm buffer, scaled to
 //! the configured size when `--viewport` is given), and prints what it
 //! observes: `configured WxH` (then `states [...]`), `wm_capabilities [...]`,
-//! `keyboard enter`, `pointer enter`,
+//! `keyboard enter SURFACE`, `pointer enter`,
 //! `shortcuts inhibitor active`, `activation token …`. `--cursor` sets a
 //! `wp_cursor_shape` on the first pointer enter, `--activate-self-after`
 //! asks `xdg_activation_v1` (with the keyboard-enter serial) to activate this
@@ -27,7 +27,8 @@
 //! through a `wp_single_pixel_buffer` instead of an shm buffer; `--lock-pointer`
 //! locks the pointer on enter and prints `relative motion`. `--lock SECS`
 //! locks the session with `ext_session_lock_v1` (a solid purple lock surface
-//! per output), holds it for `SECS` seconds, then unlocks. `--presentation`
+//! per output, each printed as `lock surface ID`), holds it for `SECS`
+//! seconds, then unlocks. `--presentation`
 //! asks `wp_presentation` for feedback on its first frame and prints
 //! `presented seq=… refresh=… ns`. `--tearing` sets
 //! `wp_tearing_control` async; `--text-input` enables a `zwp_text_input_v3`
@@ -36,7 +37,9 @@
 //! `xdg_dialog_v1`; `--alpha` sets `wp_alpha_modifier_v1` opacity (percent);
 //! `--fifo` and `--commit-timing` commit three frames through `wp_fifo_v1` /
 //! `wp_commit_timer_v1` and print when each callback fires; `--tag` and
-//! `--icon` set an `xdg_toplevel_tag` and an icon name; `--bell` rings the
+//! `--icon` set an `xdg_toplevel_tag` and an icon name (`--icon-buffer` also
+//! adds the window's own 64×64 shm buffer to the icon, so closing the client
+//! destroys that buffer before the icon); `--bell` rings the
 //! `xdg_system_bell`; `--export` exports the toplevel through `xdg_foreign_v2`
 //! and prints the handle; `--drag` starts a drag with an
 //! `xdg_toplevel_drag_v1` on the first button press (the toplevel follows the
@@ -48,7 +51,7 @@ use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{wl_output, wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
@@ -504,9 +507,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     fn event(app: &mut Self, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
-            wl_keyboard::Event::Enter { serial, .. } => {
+            wl_keyboard::Event::Enter { serial, surface, .. } => {
                 app.keyboard_serial = Some(serial);
-                println!("keyboard enter");
+                println!("keyboard enter {}", surface.id());
             }
             wl_keyboard::Event::Leave { .. } => println!("keyboard leave"),
             wl_keyboard::Event::Keymap { fd, size, .. } => app.keymap = Some((fd, size)),
@@ -610,7 +613,7 @@ fn main() {
     let (mut want_decoration, mut want_fractional, mut want_single_pixel, mut want_lock) = (false, false, false, false);
     let mut exit_after: Option<u64> = None;
     let (mut modal, mut want_fifo, mut want_timing, mut want_bell, mut want_export, mut want_drag) = (false, false, false, false, false, false);
-    let (mut want_gestures, mut want_tablet) = (false, false);
+    let (mut want_gestures, mut want_tablet, mut icon_buffer) = (false, false, false);
     let mut want_fullscreen = false;
     let (mut alpha, mut tag, mut icon): (Option<u32>, Option<String>, Option<String>) = (None, None, None);
     START.with(|_| ());
@@ -640,6 +643,7 @@ fn main() {
             "--commit-timing" => want_timing = true,
             "--tag" => tag = args.next(),
             "--icon" => icon = args.next(),
+            "--icon-buffer" => icon_buffer = true,
             "--bell" => want_bell = true,
             "--export" => want_export = true,
             "--drag" => want_drag = true,
@@ -749,6 +753,9 @@ fn main() {
             Some(manager) => {
                 let icon = manager.create_icon(&qh, ());
                 icon.set_name(name.clone());
+                if icon_buffer {
+                    icon.add_buffer(&buffer, 1);
+                }
                 manager.set_icon(&toplevel, Some(&icon));
                 println!("toplevel icon set");
             }
@@ -922,6 +929,7 @@ fn main() {
                 for output in app.outputs.clone() {
                     let lock_surface_wl = compositor.create_surface(&qh, ());
                     let _ = lock.get_lock_surface(&lock_surface_wl, &output, &qh, lock_surface_wl.clone());
+                    println!("lock surface {}", lock_surface_wl.id());
                 }
                 lock_object = Some(lock);
             }

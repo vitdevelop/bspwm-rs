@@ -1727,6 +1727,8 @@ pub fn run() {
         }
         SessionEvent::ActivateSession => {
             tracing::info!("session resumed");
+            // Programs started from now on belong to this session again.
+            crate::state::export_activation_env();
             state.backend_data.resumed_at = Some(std::time::Instant::now());
             state.backend_data.handed_over = false;
             if libinput_session.resume().is_err() {
@@ -1878,6 +1880,7 @@ pub fn run() {
     crate::xwayland::init(&mut state);
     crate::hotkeys::canonicalize_virtual_modifiers(&mut state);
     crate::ipc::init(&mut state);
+    crate::state::export_activation_env();
     crate::bspwmrc::run();
 
     match smithay::reexports::calloop::signals::Signals::new(&[

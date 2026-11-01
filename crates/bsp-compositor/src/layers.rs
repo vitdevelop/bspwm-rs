@@ -184,8 +184,10 @@ pub fn on_commit<Bd: Backend + 'static>(state: &mut State<Bd>, surface: &WlSurfa
         layer.layer_surface().send_configure();
     }
     let state_now = layer.cached_state();
+    // Not while locked: the lock surface keeps the keyboard.
     if state_now.keyboard_interactivity == KeyboardInteractivity::Exclusive
         && matches!(layer.layer(), Layer::Top | Layer::Overlay)
+        && !state.protocols.session_lock.locked
     {
         if let Some(keyboard) = state.seat.get_keyboard() {
             let current = keyboard.current_focus().and_then(|t| t.wl_surface().map(|s| s.into_owned()));

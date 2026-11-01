@@ -41,30 +41,25 @@ bspc rule -a spotify desktop='^10' follow=on
 bspc rule -a Screenkey manage=off
 
 # --- Autostart -------------------------------------------------------------------
-# Each program is started once per compositor, so `bspc wm -r` does not duplicate it.
-# The check is a pid file per Wayland display, not `pgrep`: the same programs may already be
-# running for another session (a waybar under Hyprland, say) and must not stop this one's.
-once() {
-	name=${1##*/}
-	pidfile="${XDG_RUNTIME_DIR:-/tmp}/bspwm-rs-${WAYLAND_DISPLAY:-none}-$name.pid"
-	if [ -r "$pidfile" ] && [ "$(cat "/proc/$(cat "$pidfile")/comm" 2>/dev/null)" = "$name" ]; then
-		return
-	fi
-	setsid "$@" >/dev/null 2>&1 &
-	echo $! > "$pidfile"
-}
+# `bspc wm --spawn` makes each of these a child of bspwm-rs: it dies with the
+# compositor, and `bspc wm -r` running this file again leaves it alone (or
+# restarts it if its arguments changed here). It gets the compositor's
+# environment, not this script's: an `export` above does not reach it.
+# Two copies of one program need `--name`: `bspc wm --spawn --name left swaybg ...`.
 WAYBAR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/bspwm-rs/waybar"
 
 # Portals (flameshot, screen sharing) reach the compositor through D-Bus-activated
 # services: give them this session's display (not a previous Hyprland's) and restart
-# them so an already-running one does not keep talking to the old one.
+# them so an already-running one does not keep talking to the old one. (The
+# compositor exports its display itself too, at startup and on every switch back
+# to its VT; the update here is kept so the restart below sees it.)
 {
 	dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE PATH
 	systemctl --user restart xdg-desktop-portal-wlr xdg-desktop-portal
 } >/dev/null 2>&1 &
-once swaybg -i /usr/share/backgrounds/archlinux/landscape.jpg
-once waybar -c "$WAYBAR_DIR/config.jsonc" -s "$WAYBAR_DIR/style.css"
-once kanshi
-once gammastep
-once dunst
-once wl-paste --watch cliphist store
+bspc wm --spawn swaybg -i /usr/share/backgrounds/archlinux/landscape.jpg
+bspc wm --spawn waybar -c "$WAYBAR_DIR/config.jsonc" -s "$WAYBAR_DIR/style.css"
+bspc wm --spawn kanshi
+bspc wm --spawn gammastep
+bspc wm --spawn dunst
+bspc wm --spawn wl-paste --watch cliphist store

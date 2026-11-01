@@ -27,6 +27,136 @@ pub fn clean_signal_mask(command: &mut Command) -> &mut Command {
     unsafe { command.pre_exec(|| { unblock_signals(); Ok(()) }) }
 }
 
+/// Makes `command`'s child receive `SIGTERM` the moment this process exits,
+/// for any reason — a clean `bspc quit`, an emergency quit, or a crash — not
+/// just a graceful shutdown path here getting a chance to run: `bspwm-rs`
+/// might never run another line of code. `bspc wm --spawn`'s whole point is
+/// that a panel, the wallpaper or a gamma daemon must not keep running for a
+/// desktop that no longer has a compositor drawing it.
+fn die_with_parent(command: &mut Command) -> &mut Command {
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: `prctl(PR_SET_PDEATHSIG, ...)` and `getppid`/`_exit` between
+    // `fork` and `exec` touch no memory shared with the parent and are
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0);
+            // The signal only comes for a death after `prctl`. A parent that died
+            // before it has already handed us to init or a subreaper.
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A child of `bspc wm --spawn`/`--respawn`.
+pub struct Supervised {
+    argv: Vec<String>,
+    child: std::process::Child,
+}
+
+/// How long a replaced child has to exit on `SIGTERM` before it gets `SIGKILL`.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The name a child is tracked by: `name`, else the program's file name.
+fn tracking_key(name: Option<&str>, program: &str) -> String {
+    name.map_or_else(
+        || std::path::Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program).to_string(),
+        str::to_string,
+    )
+}
+
+/// Runs `argv` as a child of the compositor, tracked in `state.supervised` by
+/// [`tracking_key`]. While a child of that name is alive, `--spawn` with the
+/// same argv does nothing (`bspwmrc` runs again on every `wm -r`), and a
+/// changed argv or `force` (`--respawn`) replaces it. The child dies with the
+/// compositor through `die_with_parent`, so nothing here stops it on exit.
+///
+/// The error is the reply for `bspc`.
+pub fn supervised<Bd: crate::state::Backend + 'static>(
+    state: &mut crate::state::State<Bd>,
+    name: Option<&str>,
+    argv: &[String],
+    force: bool,
+) -> Result<(), String> {
+    let Some((program, args)) = argv.split_first() else {
+        return Ok(());
+    };
+    let key = tracking_key(name, program);
+    if let Some(mut old) = state.supervised.remove(&key) {
+        if matches!(old.child.try_wait(), Ok(None)) {
+            if !force && old.argv == argv {
+                state.supervised.insert(key, old);
+                return Ok(());
+            }
+            stop(state, old.child);
+        }
+    }
+    let mut command = Command::new(program);
+    command.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    die_with_parent(clean_signal_mask(&mut command));
+    let child = command.spawn().map_err(|err| format!("wm --spawn: cannot run {program}: {err}.\n"))?;
+    state.supervised.insert(key, Supervised { argv: argv.to_vec(), child });
+    Ok(())
+}
+
+/// Reaps and forgets every `wm --spawn` child that has exited on its own, so
+/// none stays a zombie (a second dunst exits at once when another session's
+/// dunst owns the notification service on the shared session bus).
+pub fn reap_exited<Bd: crate::state::Backend + 'static>(state: &mut crate::state::State<Bd>) {
+    state.supervised.retain(|name, s| match s.child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(status)) => {
+            tracing::info!(name, %status, "a wm --spawn child exited");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(name, "cannot check a wm --spawn child: {err}");
+            false
+        }
+    });
+}
+
+/// Sends `child` `SIGTERM`, and `SIGKILL` if it is still running after
+/// [`STOP_GRACE`]; reaps it either way without blocking the event loop.
+fn stop<Bd: crate::state::Backend + 'static>(state: &mut crate::state::State<Bd>, child: std::process::Child) {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let pid = child.id();
+    // SAFETY: `kill(2)` only sends a signal; `child` is not reaped yet, so its
+    // pid cannot have been reused.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    let slot = Rc::new(RefCell::new(Some(child)));
+    let timer_slot = slot.clone();
+    let armed = state.handle.insert_source(Timer::from_duration(STOP_GRACE), move |_, _, _| {
+        if let Some(child) = timer_slot.borrow_mut().take() {
+            kill_and_reap(child);
+        }
+        TimeoutAction::Drop
+    });
+    if armed.is_err() {
+        tracing::warn!(pid, "cannot arm the stop timer; killing the old child at once");
+        if let Some(child) = slot.borrow_mut().take() {
+            kill_and_reap(child);
+        }
+    }
+}
+
+/// `SIGKILL`s `child` unless it has exited, then reaps it off the event loop.
+fn kill_and_reap(mut child: std::process::Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        tracing::warn!(pid = child.id(), "a replaced wm --spawn child did not exit on SIGTERM; killing it");
+        let _ = child.kill();
+        crate::hotkeys::reap(child);
+    }
+}
+
 /// Runs `external_rules_command` for a window that is about to be managed, without
 /// waiting for it: the command's standard output is read as it arrives (a
 /// calloop source), and `done` runs with the effects it printed once the command
@@ -186,6 +316,13 @@ fn describe_consequence(c: &bsp_core::rules::RuleConsequence) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_is_tracked_by_its_name_else_its_file_name() {
+        assert_eq!(tracking_key(None, "/usr/bin/waybar"), "waybar");
+        assert_eq!(tracking_key(None, "waybar"), "waybar");
+        assert_eq!(tracking_key(Some("left"), "/usr/bin/swaybg"), "left");
+    }
 
     #[test]
     fn the_consequence_is_described_as_bspwm_prints_it() {

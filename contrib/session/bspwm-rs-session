@@ -39,4 +39,4 @@ if [ -t 1 ]; then
 	mkdir -p "$(dirname "$LOG")"
 	exec >"$LOG" 2>&1
 fi
-BSPWM_LOG="${BSPWM_LOG:-info}" exec "$BIN_DIR/bspwm-rs"
+RUST_BACKTRACE="${RUST_BACKTRACE:-1}" BSPWM_LOG="${BSPWM_LOG:-info}" exec "$BIN_DIR/bspwm-rs"

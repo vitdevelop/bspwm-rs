@@ -72,7 +72,7 @@ What still behaves differently once a `bspwmrc` and `sxhkdrc` are in place. Ever
 
 | File | Installed as | Contents |
 | --- | --- | --- |
-| `bspwmrc` | `~/.config/bspwm/bspwmrc` | desktops 1–10, gaps, monocle options, rules, keyboard repeat, autostart (`swaybg`, `waybar`, `kanshi`, `gammastep`, `dunst`, `cliphist`), each started once so `bspc wm -r` does not duplicate them |
+| `bspwmrc` | `~/.config/bspwm/bspwmrc` | desktops 1–10, gaps, monocle options, rules, keyboard repeat, autostart (`swaybg`, `waybar`, `kanshi`, `gammastep`, `dunst`, `cliphist`) started via `bspc wm --spawn`, so each is a child of the compositor (dies with it) and `bspc wm -r` re-running this file does not duplicate them; they get the compositor's environment, not the script's exports |
 | `waybar/` | `~/.config/bspwm-rs/waybar/` | a copy of the waybar config with `hyprland/workspaces` replaced by `ext/workspaces`; the original waybar config is untouched |
 | `bspwm-rs-session` | `~/.local/bin/` | the launcher: puts `bspc` on `PATH`, sets the keyboard layout through `XKB_DEFAULT_LAYOUT`/`XKB_DEFAULT_OPTIONS` (edit or pre-set them; `altwin:swap_alt_win` makes `super` the physical Alt key), logs to `~/.local/state/bspwm-rs.log` |
 

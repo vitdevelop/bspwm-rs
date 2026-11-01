@@ -349,6 +349,14 @@ fn spawn<Bd: Backend + 'static>(state: &mut State<Bd>) -> bool {
             }
         }
     };
+    // Every Xwayland numbers its surfaces from 1 again, and Smithay's serial
+    // table never forgets one. Kept across a restart, a window of the new
+    // Xwayland whose serial arrives before its surface's commit is paired with
+    // the previous Xwayland's dead surface of that number: after a desktop
+    // switch it stays transparent and takes no input.
+    let fresh = XWaylandShellState::new::<State<Bd>>(&state.display_handle);
+    let old = std::mem::replace(&mut state.protocols.xwayland_shell, fresh);
+    state.display_handle.remove_global::<State<Bd>>(old.global());
     let spawned = XWayland::spawn(
         &state.display_handle,
         state.xwayland.display,
@@ -783,14 +791,26 @@ pub fn try_config<Bd: Backend + 'static>(state: &mut State<Bd>, command: &bsp_ip
 
 impl<Bd: Backend + 'static> XWaylandShellHandler for State<Bd> {
     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
-        &mut self.protocols._xwayland_shell
+        &mut self.protocols.xwayland_shell
     }
 
     /// An X11 window's `wl_surface` exists only once Xwayland has created
     /// and associated it — after the map request. Keyboard focus that was
     /// meant for the window (`focus_node` at map time found no surface yet)
     /// is completed here.
-    fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, _surface: X11Surface) {
+    fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
+        // A window shown again after a desktop switch is focused before Xwayland
+        // gives it its new `wl_surface`, so the enter went to the old, dead one,
+        // and the focus target (the X11 window) has not changed since. Enter it
+        // again: until then it got no keys, and an emulator or a game that pauses
+        // while not focused stayed blank until another window was clicked.
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let target = crate::focus::FocusTarget::X11(surface);
+            if keyboard.current_focus().as_ref() == Some(&target) && !self.protocols.session_lock.locked {
+                keyboard.set_focus(self, None, smithay::utils::SERIAL_COUNTER.next_serial());
+                keyboard.set_focus(self, Some(target), smithay::utils::SERIAL_COUNTER.next_serial());
+            }
+        }
         crate::input::sync_keyboard_focus(self);
         // An X11 window shown again (its desktop switched to) has no buffer until
         // its next commit, so nothing is under the pointer yet: look again then,

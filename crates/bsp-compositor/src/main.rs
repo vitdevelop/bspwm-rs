@@ -51,6 +51,7 @@ mod shell;
 mod state;
 mod taskbar;
 mod tearing;
+mod toplevel_icon;
 mod toplevel_drag;
 mod virtual_pointer;
 mod workspaces;
@@ -85,6 +86,15 @@ fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    // A panic ends the session (release builds abort), so the log must say
+    // where it came from, whatever `RUST_BACKTRACE` says.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!("bspwm-rs panicked: {info}\n{backtrace}");
+        default_hook(info);
+    }));
 
     #[cfg(feature = "nested")]
     winit_backend::run();

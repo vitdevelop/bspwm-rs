@@ -285,6 +285,8 @@ pub struct State<Bd: Backend + 'static> {
     /// (`crate::pointer_action`) — compositor-local for the same
     /// reason as `hotkeys_inline_bspc` above.
     pub pointer_settings: crate::pointer_action::PointerSettings,
+    /// Children of `bspc wm --spawn`/`--respawn` by name (`crate::spawn::supervised`).
+    pub supervised: std::collections::HashMap<String, crate::spawn::Supervised>,
     /// Buttons whose press was swallowed (`swallow_first_click`, a drag binding):
     /// their release is not forwarded either, or the client would see a release
     /// with no press.
@@ -390,6 +392,7 @@ impl<Bd: Backend + 'static> State<Bd> {
             hotkey_matcher,
             hotkeys_inline_bspc: true,
             pointer_settings: crate::pointer_action::PointerSettings::default(),
+            supervised: std::collections::HashMap::new(),
             swallowed_buttons: std::collections::HashSet::new(),
             sync_pending: false,
             warp_from: None,
@@ -554,6 +557,38 @@ pub fn export_session_env() {
                 std::env::set_var(key, value);
             }
         }
+    }
+}
+
+/// The variables [`export_activation_env`] hands to D-Bus and systemd.
+const ACTIVATION_VARS: [&str; 6] =
+    ["WAYLAND_DISPLAY", "DISPLAY", bsp_ipc::wire::SOCKET_ENV_VAR, "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "PATH"];
+
+/// Makes programs that D-Bus or systemd start (Nautilus, portals, anything
+/// `DBusActivatable`) open on this session: puts this compositor's
+/// [`ACTIVATION_VARS`] into the user's activation environment with
+/// `dbus-update-activation-environment --systemd`.
+///
+/// All of one user's logins share that environment, so with two sessions
+/// on two VTs the last one to start used to win, and kept winning after it
+/// exited. The DRM backend calls this at startup and each time its session
+/// becomes active again, so the session on screen is the one programs open
+/// on. A program already running in the other session (single-instance
+/// apps like Nautilus) still opens its new window there. Not waited on; a
+/// missing `dbus-update-activation-environment` is only logged.
+#[cfg_attr(not(feature = "real"), allow(dead_code))]
+pub fn export_activation_env() {
+    let mut command = std::process::Command::new("dbus-update-activation-environment");
+    command.arg("--systemd");
+    for key in ACTIVATION_VARS {
+        if let Ok(value) = std::env::var(key) {
+            command.arg(format!("{key}={value}"));
+        }
+    }
+    command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match crate::spawn::clean_signal_mask(&mut command).spawn() {
+        Ok(child) => crate::hotkeys::reap(child),
+        Err(err) => tracing::warn!("cannot update the D-Bus activation environment: {err}"),
     }
 }
 
