@@ -948,12 +948,16 @@ fn sync_one_window<Bd: Backend + 'static>(
 /// Moves `popup` so it lies inside the output of the window or layer surface
 /// it belongs to, using the client's own `constraint_adjustment` (flip,
 /// slide, resize). Without it a menu opened near a screen edge (waybar's, at
-/// the top) can land outside the screen. Does nothing while the popup has no
-/// parent yet; a layer-shell popup is handled again from
-/// `WlrLayerShellHandler::new_popup` once it has one.
+/// the top) can land outside the screen. A submenu's positioner is relative
+/// to its parent popup, not to the window, so the parent popups' offsets
+/// count too; without them a submenu of a menu opened right of the window's
+/// corner (Firefox's settings menu) ran past the screen edge. Does nothing
+/// while the popup has no parent yet; a layer-shell popup is handled again
+/// from `WlrLayerShellHandler::new_popup` once it has one.
 pub fn unconstrain_popup<Bd: Backend + 'static>(state: &State<Bd>, popup: &PopupSurface) {
-    use smithay::desktop::{layer_map_for_output, find_popup_root_surface, WindowSurfaceType};
-    let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
+    use smithay::desktop::{layer_map_for_output, find_popup_root_surface, get_popup_toplevel_coords, WindowSurfaceType};
+    let kind = PopupKind::Xdg(popup.clone());
+    let Ok(root) = find_popup_root_surface(&kind) else {
         return;
     };
     // The root's origin in global coordinates, and the output it is on.
@@ -979,7 +983,7 @@ pub fn unconstrain_popup<Bd: Backend + 'static>(state: &State<Bd>, popup: &Popup
     let Some(mut target) = output.and_then(|o| state.space.output_geometry(&o)) else {
         return;
     };
-    target.loc -= origin;
+    target.loc -= origin + get_popup_toplevel_coords(&kind);
     popup.with_pending_state(|s| {
         s.geometry = s.positioner.get_unconstrained_geometry(target);
     });

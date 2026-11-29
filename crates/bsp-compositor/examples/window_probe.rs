@@ -9,6 +9,7 @@
 //!              [--presentation] [--tearing] [--text-input] [--exit-after SECS]
 //!              [--modal] [--alpha PERCENT] [--fifo] [--commit-timing] [--tag T]
 //!              [--icon NAME] [--icon-buffer] [--bell] [--export] [--drag] [--gestures] [--tablet]
+//!              [--submenu]
 //! ```
 //!
 //! It maps a toplevel showing a solid colour (a 64×64 shm buffer, scaled to
@@ -44,7 +45,11 @@
 //! and prints the handle; `--drag` starts a drag with an
 //! `xdg_toplevel_drag_v1` on the first button press (the toplevel follows the
 //! pointer); `--gestures` and `--tablet` bind `zwp_pointer_gestures_v1` /
-//! `zwp_tablet_manager_v2` and print the events they deliver.
+//! `zwp_tablet_manager_v2` and print the events they deliver. `--submenu`
+//! opens a 300×200 menu popup below the window's top-right corner (growing
+//! left, like a browser's settings menu), then a 250×150 submenu off the
+//! menu's right side that may flip left, and prints each
+//! `popup NAME at X,Y WxH` (relative to its parent).
 
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -69,7 +74,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1};
 use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::wp::alpha_modifier::v1::client::{wp_alpha_modifier_surface_v1, wp_alpha_modifier_v1};
 use wayland_protocols::wp::commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1};
 use wayland_protocols::wp::fifo::v1::client::{wp_fifo_manager_v1, wp_fifo_v1};
@@ -135,6 +140,9 @@ struct App {
     drag_started: bool,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     frames: u32,
+    /// `--submenu`: the buffer popups show, and the configured menu's xdg_surface.
+    popup_buffer: Option<wl_buffer::WlBuffer>,
+    menu: Option<xdg_surface::XdgSurface>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -450,6 +458,34 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
     }
 }
 
+/// A popup's xdg_surface: shows the buffer once configured.
+impl Dispatch<xdg_surface::XdgSurface, (wl_surface::WlSurface, &'static str)> for App {
+    fn event(app: &mut Self, xdg: &xdg_surface::XdgSurface, event: xdg_surface::Event, data: &(wl_surface::WlSurface, &'static str), _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg.ack_configure(serial);
+            data.0.attach(app.popup_buffer.as_ref(), 0, 0);
+            data.0.commit();
+            if data.1 == "menu" && app.menu.is_none() {
+                app.menu = Some(xdg.clone());
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, &'static str> for App {
+    fn event(_: &mut Self, _: &xdg_popup::XdgPopup, event: xdg_popup::Event, name: &&'static str, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            xdg_popup::Event::Configure { x, y, width, height } => println!("popup {name} at {x},{y} {width}x{height}"),
+            xdg_popup::Event::PopupDone => println!("popup {name} done"),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_positioner::XdgPositioner, ()> for App {
+    fn event(_: &mut Self, _: &xdg_positioner::XdgPositioner, _: xdg_positioner::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
     fn event(app: &mut Self, _: &xdg_toplevel::XdgToplevel, event: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
@@ -614,6 +650,7 @@ fn main() {
     let mut exit_after: Option<u64> = None;
     let (mut modal, mut want_fifo, mut want_timing, mut want_bell, mut want_export, mut want_drag) = (false, false, false, false, false, false);
     let (mut want_gestures, mut want_tablet, mut icon_buffer) = (false, false, false);
+    let mut want_submenu = false;
     let mut want_fullscreen = false;
     let (mut alpha, mut tag, mut icon): (Option<u32>, Option<String>, Option<String>) = (None, None, None);
     START.with(|_| ());
@@ -649,6 +686,7 @@ fn main() {
             "--drag" => want_drag = true,
             "--gestures" => want_gestures = true,
             "--tablet" => want_tablet = true,
+            "--submenu" => want_submenu = true,
             other => {
                 eprintln!("unknown option {other}");
                 std::process::exit(2);
@@ -921,6 +959,25 @@ fn main() {
         let _ = rustix::fs::fcntl_setfl(conn.backend().poll_fd(), flags | rustix::fs::OFlags::NONBLOCK);
     }
     let start = Instant::now();
+    app.popup_buffer = Some(buffer.clone());
+    let (mut menu_opened, mut submenu_opened) = (false, false);
+    // Opens a popup of `parent` at `anchor` (x, y, w, h in the parent's
+    // coordinates), `size` big, allowed to flip and slide on both axes.
+    let open_popup = |parent: &xdg_surface::XdgSurface, anchor: (i32, i32, i32, i32), edge: xdg_positioner::Anchor, gravity: xdg_positioner::Gravity, size: (i32, i32), name: &'static str| {
+        let positioner = wm_base.create_positioner(&qh, ());
+        positioner.set_size(size.0, size.1);
+        positioner.set_anchor_rect(anchor.0, anchor.1, anchor.2, anchor.3);
+        positioner.set_anchor(edge);
+        positioner.set_gravity(gravity);
+        use xdg_positioner::ConstraintAdjustment as C;
+        positioner.set_constraint_adjustment(C::FlipX | C::FlipY | C::SlideX | C::SlideY);
+        let popup_surface = compositor.create_surface(&qh, ());
+        let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &qh, (popup_surface.clone(), name));
+        let _ = popup_xdg.get_popup(Some(parent), &positioner, &qh, name);
+        popup_xdg.set_window_geometry(0, 0, size.0, size.1);
+        popup_surface.commit();
+        positioner.destroy();
+    };
     let mut lock_object = None;
     if let Some(_secs) = lock_secs {
         match &app.lock_manager {
@@ -972,6 +1029,14 @@ fn main() {
             if start.elapsed() > Duration::from_secs(secs) {
                 break;
             }
+        }
+        if want_submenu && !menu_opened && app.size.0 > 0 && start.elapsed() > Duration::from_secs(1) {
+            menu_opened = true;
+            open_popup(&xdg, (app.size.0 - 40, 0, 40, 30), xdg_positioner::Anchor::BottomRight, xdg_positioner::Gravity::BottomLeft, (300, 200), "menu");
+        }
+        if let (false, Some(menu)) = (submenu_opened, app.menu.clone()) {
+            submenu_opened = true;
+            open_popup(&menu, (0, 40, 300, 30), xdg_positioner::Anchor::TopRight, xdg_positioner::Gravity::BottomRight, (250, 150), "submenu");
         }
         if let (Some(secs), false) = (activate_after, activated) {
             if start.elapsed() > Duration::from_secs(secs) {
