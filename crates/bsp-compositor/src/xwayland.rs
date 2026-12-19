@@ -107,6 +107,13 @@ pub struct XWaylandState {
     /// dropped, so the window is sized full screen from its first frame rather
     /// than tiled until a later retry request lands.
     pending_fullscreen: std::collections::HashSet<u32>,
+    /// Numbers every map of an X11 window, so that what one map started (its
+    /// properties timeout, its `external_rules_command`) does not act on a later
+    /// map of the same window after an unmap.
+    map_serial: u64,
+    /// X11 windows waiting for `external_rules_command`, with the map
+    /// ([`Self::map_serial`]) the command runs for.
+    awaiting_rules: std::collections::HashMap<u32, u64>,
     /// X11 windows shown but not managed (override-redirect, menus, …).
     unmanaged: Vec<Window>,
     /// The desktop list last written on the root window (`publish_ewmh`).
@@ -129,8 +136,9 @@ const MAP_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis
 
 /// What the X worker's answer to [`Job::Extra`] completes.
 enum Pending {
-    /// A managed window that maps once its type and state are known.
-    Map(Box<X11Surface>),
+    /// A managed window that maps once its type and state are known, and
+    /// which map that is ([`XWaylandState::map_serial`]).
+    Map(Box<X11Surface>, u64),
     /// An override-redirect window (already shown) whose struts are still unknown.
     Struts,
 }
@@ -287,7 +295,7 @@ fn submit<Bd: Backend + 'static>(state: &mut State<Bd>, job: Job) -> bool {
 fn handle_reply<Bd: Backend + 'static>(state: &mut State<Bd>, reply: Reply) {
     match reply {
         Reply::Extra(window, extra) => match state.xwayland.pending.remove(&window) {
-            Some(Pending::Map(surface)) => {
+            Some(Pending::Map(surface, _)) => {
                 // Closed while we were asking: nothing to map.
                 if surface.alive() {
                     finish_map(state, *surface, extra);
@@ -434,6 +442,7 @@ fn restart<Bd: Backend + 'static>(state: &mut State<Bd>) {
     state.xwayland.worker = None;
     state.xwayland.pending.clear();
     state.xwayland.timed_out.clear();
+    state.xwayland.awaiting_rules.clear();
     state.xwayland.published_desktops = None;
     state.xwayland.emulated.clear();
     state.xwayland.emulated_asked.clear();
@@ -523,6 +532,32 @@ fn finish_map<Bd: Backend + 'static>(state: &mut State<Bd>, window: X11Surface, 
         crate::shell::map_new_window(state, element, window.class(), window.instance(), window.title(), consequence);
     }
     state.backend_data.queue_redraw();
+}
+
+/// A new [`XWaylandState::map_serial`].
+fn next_map_serial<Bd: Backend + 'static>(state: &mut State<Bd>) -> u64 {
+    state.xwayland.map_serial = state.xwayland.map_serial.wrapping_add(1);
+    state.xwayland.map_serial
+}
+
+/// X11 window `window` waits for `external_rules_command`
+/// (`shell::map_new_window`); the serial returned goes to [`rules_answered`].
+pub(crate) fn await_rules<Bd: Backend + 'static>(state: &mut State<Bd>, window: u32) -> u64 {
+    let serial = next_map_serial(state);
+    state.xwayland.awaiting_rules.insert(window, serial);
+    serial
+}
+
+/// The rules command started with `serial` answered: whether `window` is still
+/// waiting for it — not unmapped, destroyed or mapped again since (an unmapped
+/// X11 window is still `alive()`, and managing it would leave a node with no
+/// surface). It stops waiting either way.
+pub(crate) fn rules_answered<Bd: Backend + 'static>(state: &mut State<Bd>, window: u32, serial: u64) -> bool {
+    if state.xwayland.awaiting_rules.get(&window) != Some(&serial) {
+        return false;
+    }
+    state.xwayland.awaiting_rules.remove(&window);
+    true
 }
 
 /// What an X11 window's `_NET_WM_WINDOW_TYPE` asks for, before any rule.
@@ -842,7 +877,8 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         // Its type, state and struts come from the X server without waiting for
         // it here; the window is managed when they arrive (`finish_map`).
         let id = window.window_id();
-        self.xwayland.pending.insert(id, Pending::Map(Box::new(window.clone())));
+        let serial = next_map_serial(self);
+        self.xwayland.pending.insert(id, Pending::Map(Box::new(window.clone()), serial));
         if !submit(self, Job::Extra(id)) {
             self.xwayland.pending.remove(&id);
             finish_map(self, window, X11Extra::default());
@@ -853,7 +889,12 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         // and the worker, which may be stuck, is replaced.
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
         let _ = self.handle.insert_source(Timer::from_duration(MAP_ANSWER_TIMEOUT), move |_, _, state| {
-            if let Some(Pending::Map(surface)) = state.xwayland.pending.remove(&id) {
+            // Only this map's entry: after an unmap and a new map, the entry is
+            // the new map's, with its own timer.
+            if !matches!(state.xwayland.pending.get(&id), Some(Pending::Map(_, s)) if *s == serial) {
+                return TimeoutAction::Drop;
+            }
+            if let Some(Pending::Map(surface, _)) = state.xwayland.pending.remove(&id) {
                 tracing::warn!(window = id, "the X server did not answer in time; managing the window without its properties");
                 state.xwayland.worker = None;
                 state.xwayland.timed_out.insert(id);
@@ -881,6 +922,7 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         self.xwayland.timed_out.remove(&window.window_id());
         self.xwayland.pending.remove(&window.window_id());
         self.xwayland.pending_fullscreen.remove(&window.window_id());
+        self.xwayland.awaiting_rules.remove(&window.window_id());
         if let Some(element) = window_of(self, &window) {
             forget_window(self, &element);
         }
@@ -892,6 +934,7 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         self.xwayland.timed_out.remove(&window.window_id());
         self.xwayland.pending.remove(&window.window_id());
         self.xwayland.pending_fullscreen.remove(&window.window_id());
+        self.xwayland.awaiting_rules.remove(&window.window_id());
         if let Some(element) = window_of(self, &window) {
             forget_window(self, &element);
         }
@@ -1083,7 +1126,7 @@ impl<Bd: Backend + 'static> State<Bd> {
             // game asks for it right after mapping, sometimes before our
             // worker answers); remembered here and applied as a map-time
             // default in `finish_map` instead of silently dropped.
-            if node_state == "fullscreen" && matches!(self.xwayland.pending.get(&window.window_id()), Some(Pending::Map(_))) {
+            if node_state == "fullscreen" && matches!(self.xwayland.pending.get(&window.window_id()), Some(Pending::Map(..))) {
                 self.xwayland.pending_fullscreen.insert(window.window_id());
             }
             return;

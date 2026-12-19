@@ -46,12 +46,12 @@ impl Rect {
 
     /// The x coordinate just past the right edge.
     pub fn right(&self) -> i32 {
-        self.x + self.width
+        self.x.saturating_add(self.width)
     }
 
     /// The y coordinate just past the bottom edge.
     pub fn bottom(&self) -> i32 {
-        self.y + self.height
+        self.y.saturating_add(self.height)
     }
 
     /// Orders two rectangles by on-screen position: whichever is entirely
@@ -175,5 +175,11 @@ mod tests {
     fn compare_is_equal_for_identical_rectangles() {
         let r = Rect::new(0, 0, 100, 100);
         assert_eq!(r.compare(&r), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn right_and_bottom_saturate() {
+        let r = Rect::new(i32::MAX, i32::MAX, 10, 10);
+        assert_eq!((r.right(), r.bottom()), (i32::MAX, i32::MAX));
     }
 }

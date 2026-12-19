@@ -67,11 +67,11 @@ pub fn reload<Bd: Backend + 'static>(state: &mut State<Bd>) {
 }
 
 /// Builds a fresh [`bsp_hotkeys::matcher::Matcher`] over `hotkeys`'
-/// chains, in order — shared by `State::new` and [`reload`] so both
-/// build it the same way.
+/// chains and command cycles, in order — shared by `State::new` and
+/// [`reload`] so both build it the same way.
 #[must_use]
 pub fn build_matcher(hotkeys: &[LoadedHotkey]) -> bsp_hotkeys::matcher::Matcher {
-    bsp_hotkeys::matcher::Matcher::new(hotkeys.iter().map(|h| h.chords.clone()).collect())
+    bsp_hotkeys::matcher::Matcher::from_hotkeys(hotkeys)
 }
 
 /// A `KeyboardHandle::input` filter: feeds `bsp-hotkeys`' matcher and
@@ -349,7 +349,9 @@ fn run<Bd: Backend + 'static>(state: &mut State<Bd>, index: usize) {
 fn run_inline<Bd: Backend + 'static>(state: &mut State<Bd>, tokens: &[String]) {
     let args = &tokens[1..];
     match bsp_ipc::command::parse(args) {
-        Ok(bsp_ipc::command::Command::Quit(_status)) => {
+        Ok(bsp_ipc::command::Command::Quit(status)) => {
+            // The process's exit status, as `bspc quit` over the socket sets it.
+            crate::state::EXIT_STATUS.store(status.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
             state.running = false;
         }
         Ok(bsp_ipc::command::Command::Subscribe { .. }) => {

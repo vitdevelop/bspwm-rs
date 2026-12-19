@@ -15,6 +15,8 @@
 //! (so a recorder is paced by real screen updates) and reports the whole
 //! frame as damaged.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
@@ -96,6 +98,9 @@ pub struct FrameData {
     /// Captured area in the output's pixels: `(x, y, width, height)`.
     region: (i32, i32, i32, i32),
     overlay_cursor: bool,
+    /// Set once a `copy` is accepted (or the frame failed before any):
+    /// a frame copies at most one buffer.
+    used: AtomicBool,
 }
 
 struct Pending {
@@ -162,7 +167,10 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrScreencopyManagerV1, (), State<Bd>> for
             Some((mode.size.w, mode.size.h, o.current_scale().fractional_scale()))
         });
         let (Some((out_w, out_h, scale)), true) = (geometry, output.is_some()) else {
-            let frame = data_init.init(frame, FrameData { output: None, region: (0, 0, 0, 0), overlay_cursor });
+            let frame = data_init.init(
+                frame,
+                FrameData { output: None, region: (0, 0, 0, 0), overlay_cursor, used: AtomicBool::new(true) },
+            );
             frame.failed();
             return;
         };
@@ -178,7 +186,8 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrScreencopyManagerV1, (), State<Bd>> for
         };
         let (x0, y0) = (x.clamp(0, out_w), y.clamp(0, out_h));
         let (w, h) = (w.min(out_w - x0), h.min(out_h - y0));
-        let frame = data_init.init(frame, FrameData { output, region: (x0, y0, w, h), overlay_cursor });
+        let used = AtomicBool::new(w <= 0 || h <= 0);
+        let frame = data_init.init(frame, FrameData { output, region: (x0, y0, w, h), overlay_cursor, used });
         if w <= 0 || h <= 0 {
             frame.failed();
             return;
@@ -215,7 +224,7 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrScreencopyFrameV1, FrameData, State<Bd>
             Request::CopyWithDamage { buffer } => (buffer, true),
             _ => return,
         };
-        if state.protocols.screencopy.pending.iter().any(|p| &p.frame == frame) {
+        if data.used.load(Ordering::Relaxed) {
             frame.post_error(zwlr_screencopy_frame_v1::Error::AlreadyUsed, "frame already copied");
             return;
         }
@@ -232,6 +241,7 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrScreencopyFrameV1, FrameData, State<Bd>
             frame.post_error(zwlr_screencopy_frame_v1::Error::InvalidBuffer, "buffer does not match the announced format/size");
             return;
         }
+        data.used.store(true, Ordering::Relaxed);
         let wait_after = with_damage.then_some(state.protocols.screencopy.frames_rendered);
         state.protocols.screencopy.pending.push(Pending { frame: frame.clone(), buffer, wait_after });
         state.backend_data.queue_redraw();
@@ -263,7 +273,8 @@ pub fn fulfill<Bd: Backend + 'static>(state: &mut State<Bd>) {
         let Some(data) = pending.frame.data::<FrameData>() else {
             continue;
         };
-        let Some(output) = data.output.clone() else {
+        // An output unplugged since the request no longer renders.
+        let Some(output) = data.output.clone().filter(|o| state.space.outputs().any(|known| known == o)) else {
             pending.frame.failed();
             continue;
         };
@@ -327,25 +338,51 @@ pub fn fulfill<Bd: Backend + 'static>(state: &mut State<Bd>) {
 /// Copies `region` of `captured` into the client's shm `buffer`.
 pub(crate) fn copy_into(buffer: &WlBuffer, captured: &CapturedFrame, region: (i32, i32, i32, i32)) -> bool {
     let (rx, ry, rw, rh) = region;
-    if rx < 0 || ry < 0 || rx + rw > captured.width || ry + rh > captured.height {
+    let fits = |start: i32, size: i32, total: i32| start >= 0 && size >= 0 && start.checked_add(size).is_some_and(|end| end <= total);
+    if !fits(rx, rw, captured.width) || !fits(ry, rh, captured.height) {
         return false;
     }
+    // Non-negative from here on, so the `usize` conversions are exact.
+    let to_usize = |v: i32| usize::try_from(v).ok();
+    let (Some(rx), Some(ry), Some(rw), Some(rh), Some(src_width)) =
+        (to_usize(rx), to_usize(ry), to_usize(rw), to_usize(rh), to_usize(captured.width))
+    else {
+        return false;
+    };
+    let Some(row_bytes) = rw.checked_mul(4) else {
+        return false;
+    };
     let result = smithay::wayland::shm::with_buffer_contents_mut(buffer, |ptr, len, meta| {
-        if meta.width != rw || meta.height != rh || (meta.stride * rh) as usize > len {
+        if !matches!(meta.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888)
+            || to_usize(meta.width) != Some(rw)
+            || to_usize(meta.height) != Some(rh)
+        {
+            return false;
+        }
+        // `ptr..ptr+len` is the whole pool; this buffer is the
+        // `stride * height` bytes at `offset` in it.
+        let (Some(offset), Some(stride)) = (to_usize(meta.offset), to_usize(meta.stride)) else {
+            return false;
+        };
+        if stride < row_bytes || stride.checked_mul(rh).and_then(|size| size.checked_add(offset)).is_none_or(|end| end > len) {
             return false;
         }
         for row in 0..rh {
-            let src_start = (((ry + row) * captured.width + rx) * 4) as usize;
-            let src = &captured.data[src_start..src_start + (rw * 4) as usize];
-            // SAFETY: `ptr..ptr+len` is the client's shm pool mapping;
-            // the bounds check above keeps every row's `stride`-sized slot
-            // inside it, and rows are written one at a time with no other
-            // reference into that memory alive (Smithay documents that the
-            // client may mutate it concurrently, which for a plain byte
-            // copy only means it may see a partly-updated frame — the same
-            // as with any compositor).
+            let src = ((ry + row) * src_width + rx) * 4;
+            let Some(src) = captured.data.get(src..src + row_bytes) else {
+                return false;
+            };
+            // SAFETY: `ptr..ptr+len` is the client's shm pool mapping,
+            // valid for the duration of this closure. The checks above
+            // give `offset + stride * rh <= len` and `row_bytes <= stride`,
+            // so row `row`'s `row_bytes` at `offset + row * stride` lie
+            // inside the mapping and inside this buffer, and `src` is a
+            // separate heap allocation, so the ranges do not overlap. No
+            // reference into the mapping is created (the client may write
+            // to it concurrently, which for a raw byte copy only means it
+            // may see a partly-updated frame).
             unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add((row * meta.stride) as usize), src.len());
+                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(offset + row * stride), row_bytes);
             }
         }
         true

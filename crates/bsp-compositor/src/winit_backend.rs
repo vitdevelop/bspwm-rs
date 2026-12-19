@@ -214,6 +214,7 @@ pub fn run() {
         .shm_state
         .update_formats(state.backend_data.backend.renderer().shm_formats());
     state.space.map_output(&output, (0, 0));
+    crate::session_lock::output_added(&state, &output);
     crate::ipc::init(&mut state);
     // bspwm: `run_config()` is called right after the control socket
     // starts listening (`src/bspwm.c` `main()`) and before the main
@@ -275,6 +276,7 @@ pub fn run() {
                 &output,
                 &state.space,
                 &state.wm,
+                state.protocols.session_lock.locked,
                 renderer,
                 &mut fb,
                 &mut state.backend_data.damage_tracker,

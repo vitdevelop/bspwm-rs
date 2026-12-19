@@ -93,10 +93,22 @@ impl HwModel {
         ))
     }
 
-    /// Whether `action` would be accepted for output `name`, without
+    /// Whether [`Self::set_outputs`] would accept `actions`, without
     /// recording or queueing anything (`zwlr_output_configuration_v1.test`).
-    pub fn check_output(&self, name: &str, action: &OutputAction) -> Result<(), String> {
-        self.clone().set_output(name, action)
+    pub fn check_outputs(&self, actions: &[(String, OutputAction)]) -> Result<(), String> {
+        self.clone().set_outputs(actions)
+    }
+
+    /// Validates every action of `actions` in turn, each against the model as
+    /// the earlier ones leave it, and records and queues them all only if
+    /// every one is accepted: one bad action leaves the model as it was.
+    pub fn set_outputs(&mut self, actions: &[(String, OutputAction)]) -> Result<(), String> {
+        let mut trial = self.clone();
+        for (name, action) in actions {
+            trial.set_output(name, action)?;
+        }
+        *self = trial;
+        Ok(())
     }
 
     /// Validates `action` against output `name`, records it in the model
@@ -248,6 +260,27 @@ mod tests {
         assert!(m.set_output("HDMI-A-1", &OutputAction::SetScale(0.0)).is_err());
         assert!(m.set_output("HDMI-A-1", &OutputAction::SetMode(mode(1, 1, 60_000))).is_err());
         assert!(m.pending_outputs.is_empty());
+    }
+
+    #[test]
+    fn set_outputs_applies_all_or_nothing() {
+        let mut m = model();
+        let name = "HDMI-A-1".to_string();
+        let bad = [
+            (name.clone(), OutputAction::SetMode(mode(1280, 720, 60_000))),
+            (name.clone(), OutputAction::SetScale(0.0)),
+        ];
+        assert!(m.set_outputs(&bad).is_err());
+        assert_eq!(m.outputs[0].mode, mode(1920, 1080, 59_940));
+        assert!(m.pending_outputs.is_empty());
+        let good = [
+            (name.clone(), OutputAction::SetMode(mode(1280, 720, 60_000))),
+            (name, OutputAction::SetScale(2.0)),
+        ];
+        m.set_outputs(&good).unwrap();
+        assert_eq!(m.outputs[0].mode, mode(1280, 720, 60_000));
+        assert_eq!(m.outputs[0].scale, 2.0);
+        assert_eq!(m.pending_outputs.len(), 2);
     }
 
     #[test]

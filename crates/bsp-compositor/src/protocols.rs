@@ -461,7 +461,10 @@ impl<Bd: Backend + 'static> State<Bd> {
     /// Announces a newly mapped window to `ext-foreign-toplevel-list`
     /// clients (taskbars).
     pub fn toplevel_mapped(&mut self, window: WindowId, title: &str, app_id: &str) {
-        let handle = self.protocols.foreign_toplevels.new_toplevel::<State<Bd>>(title, app_id);
+        let handle = self
+            .protocols
+            .foreign_toplevels
+            .new_toplevel::<State<Bd>>(wire_str(title), wire_str(app_id));
         self.protocols.toplevel_handles.insert(window, handle);
     }
 
@@ -475,11 +478,18 @@ impl<Bd: Backend + 'static> State<Bd> {
     /// Forwards a changed title and/or app id to `ext-foreign-toplevel-list` clients.
     pub fn toplevel_changed(&mut self, window: WindowId, title: &str, app_id: &str) {
         if let Some(handle) = self.protocols.toplevel_handles.get(&window) {
-            handle.send_title(title);
-            handle.send_app_id(app_id);
+            handle.send_title(wire_str(title));
+            handle.send_app_id(wire_str(app_id));
             handle.send_done();
         }
     }
+}
+
+/// `s` up to its first NUL. A Wayland string argument cannot hold a NUL
+/// (wayland-server aborts sending one), but an X11 title or class, or a
+/// desktop name from an sxhkdrc binding, can.
+pub fn wire_str(s: &str) -> &str {
+    s.split('\0').next().unwrap_or_default()
 }
 
 /// Runs a `bspc` command line as if typed (`argv` without the leading
@@ -634,3 +644,13 @@ smithay::delegate_input_method_manager!(@<Bd: Backend + 'static> State<Bd>);
 smithay::delegate_text_input_manager!(@<Bd: Backend + 'static> State<Bd>);
 
 smithay::delegate_presentation!(@<Bd: Backend + 'static> State<Bd>);
+
+#[cfg(test)]
+mod wire_str_tests {
+    #[test]
+    fn a_string_is_cut_at_its_first_nul() {
+        assert_eq!(super::wire_str("Firefox"), "Firefox");
+        assert_eq!(super::wire_str("a\0b\0c"), "a");
+        assert_eq!(super::wire_str("\0"), "");
+    }
+}

@@ -611,6 +611,18 @@ struct DragGrab<Bd: Backend + 'static> {
 }
 
 impl<Bd: Backend + 'static> DragGrab<Bd> {
+    /// Finds the dragged window again: hotkeys and `bspc` still run during a
+    /// drag, so it may have closed, moved to another desktop, or had its
+    /// monitor or desktop removed (shifting the indices) since the last event.
+    /// `false` if it is gone; the stored indices are then not to be used.
+    fn relocate(&mut self, data: &State<Bd>) -> bool {
+        let Some((mi, di, node)) = crate::input::locate_window(data, self.window_id) else {
+            return false;
+        };
+        (self.monitor, self.desktop, self.node) = (mi, di, node);
+        true
+    }
+
     fn do_move(&mut self, data: &mut State<Bd>, location: Point<f64, Logical>, dx: i32, dy: i32) {
         let Some(client) = data.wm.monitors[self.monitor].desktops[self.desktop]
             .tree
@@ -652,7 +664,9 @@ impl<Bd: Backend + 'static> DragGrab<Bd> {
         else {
             return;
         };
-        if tmi != self.monitor {
+        // `swap_nodes` works within one tree: a target in another desktop's
+        // (a sticky window's, say) would be a `NodeId` of the wrong tree.
+        if tmi != self.monitor || tdi != self.desktop {
             return;
         }
         let target_tiled = data.wm.monitors[tmi].desktops[tdi]
@@ -737,6 +751,18 @@ impl<Bd: Backend + 'static> PointerGrab<State<Bd>> for DragGrab<Bd> {
         // motion at all while the compositor is driving it, matching
         // bspwm's fully-swallowed X11 grab.
         handle.motion(data, None, event);
+        if !self.relocate(data) {
+            // The window went away mid-drag: end the drag, leave the tree alone.
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
+        // Sent to a desktop that is not shown: nothing to drag until it is
+        // again, and then from where the pointer is by that time.
+        if data.wm.monitors[self.monitor].focused != Some(self.desktop) {
+            self.last_location = event.location;
+            self.last_time = event.time;
+            return;
+        }
 
         let dt = event.time.saturating_sub(self.last_time);
         if dt < data.pointer_settings.motion_interval {
@@ -789,6 +815,10 @@ impl<Bd: Backend + 'static> PointerGrab<State<Bd>> for DragGrab<Bd> {
             return;
         }
         if !handle.current_pressed().is_empty() {
+            return;
+        }
+        if !self.relocate(data) {
+            handle.unset_grab(self, data, event.serial, event.time, true);
             return;
         }
         broadcast_pointer_action(

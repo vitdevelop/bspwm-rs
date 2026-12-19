@@ -15,8 +15,7 @@
 
 use crate::value::CycleDir;
 use bsp_core::id::{DesktopId, MonitorId};
-use bsp_core::node::{ClientState, Layer};
-use bsp_core::tree::{Direction, SplitType};
+use bsp_core::tree::Direction;
 
 /// Node flags a `.modifier` can test (`[!](hidden|sticky|private|locked|marked|urgent)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,18 +118,23 @@ pub enum DesktopDescriptor {
     Newer,
     /// `focused`.
     Focused,
-    /// `[MONITOR_SEL:]^<n>`.
+    /// `MONITOR_SEL:^<n>` (the parser gives a bare `^<n>` as [`Self::Lookup`]).
     Nth {
-        /// An optional monitor to index within.
+        /// The monitor to index within; `None` counts across every monitor.
         monitor: Option<Box<MonitorSelector>>,
         /// The 1-based index.
         n: u16,
     },
-    /// A literal desktop id.
+    /// `MONITOR_SEL:focused`: that monitor's focused desktop.
+    FocusedOn(Box<MonitorSelector>),
+    /// A literal desktop id (the parser gives bare text as [`Self::Lookup`]).
     Id(DesktopId),
-    /// A desktop name (bare, or `%name` for a name that would otherwise
-    /// collide with a keyword or a number).
+    /// `%name`: the first desktop of that name, the whole selector after `%`
+    /// being the name (bspwm `locate_desktop()`).
     Name(String),
+    /// Bare text: a `^<n>` index, else an id, else a name, each tried in
+    /// turn when the one before finds nothing (bspwm `desktop_from_desc()`).
+    Lookup(String),
 }
 
 /// A monitor selector's descriptor.
@@ -156,12 +160,16 @@ pub enum MonitorDescriptor {
     Pointed,
     /// `primary`.
     Primary,
-    /// `^<n>`.
+    /// `^<n>` (the parser gives it as [`Self::Lookup`]).
     Nth(u16),
-    /// A literal monitor id.
+    /// A literal monitor id (the parser gives bare text as [`Self::Lookup`]).
     Id(MonitorId),
-    /// A monitor name (bare, or `%name`).
+    /// `%name`: the monitor of that name, the whole selector after `%` being
+    /// the name (bspwm `locate_monitor()`).
     Name(String),
+    /// Bare text: a `^<n>` index, else an id, else a name, each tried in
+    /// turn when the one before finds nothing (bspwm `monitor_from_desc()`).
+    Lookup(String),
 }
 
 // ---- Modifiers ---------------------------------------------------------
@@ -189,13 +197,27 @@ pub struct NodeModifiers {
     pub descendant_of: Option<bool>,
     /// `ancestor_of` the reference node.
     pub ancestor_of: Option<bool>,
-    /// A required (or excluded) [`ClientState`].
-    pub state: Option<(ClientState, bool)>,
-    /// A required (or excluded) [`Layer`].
-    pub layer: Option<(Layer, bool)>,
-    /// A required (or excluded) [`SplitType`].
-    pub split_type: Option<(SplitType, bool)>,
-    /// A required (or excluded) [`NodeFlag`].
+    /// `tiled` ([`bsp_core::node::ClientState::Tiled`]). Each state, layer
+    /// and split type has its own option, as in bspwm's `node_select_t`, so
+    /// `.!floating.!fullscreen` excludes both.
+    pub tiled: Option<bool>,
+    /// `pseudo_tiled`.
+    pub pseudo_tiled: Option<bool>,
+    /// `floating`.
+    pub floating: Option<bool>,
+    /// `fullscreen`.
+    pub fullscreen: Option<bool>,
+    /// `below` ([`bsp_core::node::Layer::Below`]).
+    pub below: Option<bool>,
+    /// `normal`.
+    pub normal: Option<bool>,
+    /// `above`.
+    pub above: Option<bool>,
+    /// `horizontal` ([`bsp_core::tree::SplitType::Horizontal`]).
+    pub horizontal: Option<bool>,
+    /// `vertical`.
+    pub vertical: Option<bool>,
+    /// Required (or excluded) [`NodeFlag`]s, at most one entry per flag.
     pub flags: Vec<(NodeFlag, bool)>,
 }
 
@@ -262,26 +284,16 @@ pub struct MonitorSelector {
     pub modifiers: MonitorModifiers,
 }
 
-/// Splits `s` at its rightmost occurrence of `sep`, matching bspwm's
-/// `strrchr`-based, right-to-left stripping in `parse_*_modifiers()`
-/// (`src/parse.c`) and the recursive `[REFERENCE#]` grammar: `#`, `:` and
-/// `.` cannot appear inside a name (`doc/bspwm.1.asciidoc`, Selectors), so
-/// the rightmost split is always the outermost one.
-fn rsplit_once_ext(s: &str, sep: char) -> (Option<&str>, &str) {
-    match s.rfind(sep) {
-        Some(i) => (Some(&s[..i]), &s[i + sep.len_utf8()..]),
-        None => (None, s),
-    }
-}
-
-/// Pops every trailing `.modifier` token off `s` (right to left, as bspwm's
-/// `parse_*_modifiers()` does), calling `apply` with each token with its
-/// leading `!` (if any) stripped and the polarity as a `bool`. Returns the
-/// remaining `[REFERENCE#]DESCRIPTOR` prefix, or `None` if `apply` rejected
-/// a token (an unrecognized modifier).
-fn strip_modifiers(mut s: &str, mut apply: impl FnMut(&str, bool) -> bool) -> Option<&str> {
-    while let Some(dot) = s.rfind('.') {
-        let tok = &s[dot + 1..];
+/// Pops every trailing `.modifier` token at or after byte `from` of `s`
+/// (right to left, as bspwm's `parse_*_modifiers()` does on the string it is
+/// given), calling `apply` with each token with its leading `!` (if any)
+/// stripped and the polarity as a `bool`. Returns `s` without those tokens,
+/// or `None` if `apply` rejected a token (an unrecognized modifier).
+fn strip_modifiers(s: &str, from: usize, mut apply: impl FnMut(&str, bool) -> bool) -> Option<&str> {
+    let mut end = s.len();
+    while let Some(dot) = s[from..end].rfind('.') {
+        let dot = from + dot;
+        let tok = &s[dot + 1..end];
         let (name, positive) = match tok.strip_prefix('!') {
             Some(rest) => (rest, false),
             None => (tok, true),
@@ -289,16 +301,47 @@ fn strip_modifiers(mut s: &str, mut apply: impl FnMut(&str, bool) -> bool) -> Op
         if !apply(name, positive) {
             return None;
         }
-        s = &s[..dot];
+        end = dot;
     }
-    Some(s)
+    Some(&s[..end])
+}
+
+/// Sets the option for `key`, as bspwm's one `OPTION_TRUE`/`OPTION_FALSE`
+/// field per value does: a later (further left) token overrides an earlier one.
+fn set_option<K: PartialEq>(options: &mut Vec<(K, bool)>, key: K, positive: bool) {
+    match options.iter_mut().find(|(k, _)| *k == key) {
+        Some(option) => option.1 = positive,
+        None => options.push((key, positive)),
+    }
 }
 
 impl NodeSelector {
     /// Parses a full node selector string.
+    ///
+    /// bspwm: `node_from_desc()`: the reference ends at the last `#` (one
+    /// inside a path's `DESKTOP_SEL`, as in `newest#@prev#older:/1/2`, moves
+    /// to the `#` before the `@` or is dropped), and the modifiers are those
+    /// after the last `:` not inside the reference, else after the reference.
     pub fn parse(s: &str) -> Option<NodeSelector> {
+        let path = s.rfind('@');
+        let mut hash = s.rfind('#');
+        let mut colon = s.rfind(':');
+        if let (Some(p), Some(h), Some(c)) = (path, hash, colon) {
+            if p < h && h < c {
+                hash = (p > 0 && s.as_bytes()[p - 1] == b'#').then(|| p - 1);
+            }
+        }
+        let (reference, start) = match hash {
+            Some(h) => (Some(Box::new(NodeSelector::parse(&s[..h])?)), h + 1),
+            None => (None, 0),
+        };
+        // A `:` before the reference's `#` is the reference's own
+        // (`@next.occupied:/#any.descendant_of.window`).
+        if colon.zip(hash).is_some_and(|(c, h)| c < h) {
+            colon = None;
+        }
         let mut modifiers = NodeModifiers::default();
-        let rest = strip_modifiers(s, |name, positive| {
+        let rest = strip_modifiers(s, colon.unwrap_or(start), |name, positive| {
             match name {
                 "focused" => modifiers.focused = Some(positive),
                 "active" => modifiers.active = Some(positive),
@@ -309,32 +352,27 @@ impl NodeSelector {
                 "same_class" => modifiers.same_class = Some(positive),
                 "descendant_of" => modifiers.descendant_of = Some(positive),
                 "ancestor_of" => modifiers.ancestor_of = Some(positive),
-                "tiled" => modifiers.state = Some((ClientState::Tiled, positive)),
-                "pseudo_tiled" => modifiers.state = Some((ClientState::PseudoTiled, positive)),
-                "floating" => modifiers.state = Some((ClientState::Floating, positive)),
-                "fullscreen" => modifiers.state = Some((ClientState::Fullscreen, positive)),
-                "below" => modifiers.layer = Some((Layer::Below, positive)),
-                "normal" => modifiers.layer = Some((Layer::Normal, positive)),
-                "above" => modifiers.layer = Some((Layer::Above, positive)),
-                "horizontal" => modifiers.split_type = Some((SplitType::Horizontal, positive)),
-                "vertical" => modifiers.split_type = Some((SplitType::Vertical, positive)),
-                "hidden" => modifiers.flags.push((NodeFlag::Hidden, positive)),
-                "sticky" => modifiers.flags.push((NodeFlag::Sticky, positive)),
-                "private" => modifiers.flags.push((NodeFlag::Private, positive)),
-                "locked" => modifiers.flags.push((NodeFlag::Locked, positive)),
-                "marked" => modifiers.flags.push((NodeFlag::Marked, positive)),
-                "urgent" => modifiers.flags.push((NodeFlag::Urgent, positive)),
+                "tiled" => modifiers.tiled = Some(positive),
+                "pseudo_tiled" => modifiers.pseudo_tiled = Some(positive),
+                "floating" => modifiers.floating = Some(positive),
+                "fullscreen" => modifiers.fullscreen = Some(positive),
+                "below" => modifiers.below = Some(positive),
+                "normal" => modifiers.normal = Some(positive),
+                "above" => modifiers.above = Some(positive),
+                "horizontal" => modifiers.horizontal = Some(positive),
+                "vertical" => modifiers.vertical = Some(positive),
+                "hidden" => set_option(&mut modifiers.flags, NodeFlag::Hidden, positive),
+                "sticky" => set_option(&mut modifiers.flags, NodeFlag::Sticky, positive),
+                "private" => set_option(&mut modifiers.flags, NodeFlag::Private, positive),
+                "locked" => set_option(&mut modifiers.flags, NodeFlag::Locked, positive),
+                "marked" => set_option(&mut modifiers.flags, NodeFlag::Marked, positive),
+                "urgent" => set_option(&mut modifiers.flags, NodeFlag::Urgent, positive),
                 _ => return false,
             }
             true
         })?;
 
-        let (reference, descriptor_str) = rsplit_once_ext(rest, '#');
-        let reference = match reference {
-            Some(r) => Some(Box::new(NodeSelector::parse(r)?)),
-            None => None,
-        };
-        let descriptor = parse_node_descriptor(descriptor_str)?;
+        let descriptor = parse_node_descriptor(&rest[start..])?;
         // `strip_modifiers` pops right to left; restore left-to-right
         // order (cosmetic — a set of AND'd constraints, order is
         // otherwise meaningless).
@@ -373,8 +411,10 @@ fn parse_node_descriptor(s: &str) -> Option<NodeDescriptor> {
     })
 }
 
+/// bspwm: `node_from_desc()`'s `@` case: the `DESKTOP_SEL` ends at the last
+/// `:`, and the jumps are split with `strtok()`, which skips empty ones.
 fn parse_path(s: &str) -> Option<Path> {
-    let (desktop_str, rest) = match s.split_once(':') {
+    let (desktop_str, rest) = match s.rsplit_once(':') {
         Some((d, r)) => (Some(d), r),
         None => (None, s),
     };
@@ -388,7 +428,7 @@ fn parse_path(s: &str) -> Option<Path> {
     };
     let mut jumps = Vec::new();
     if !jumps_str.is_empty() {
-        for part in jumps_str.split('/') {
+        for part in jumps_str.split('/').filter(|part| !part.is_empty()) {
             jumps.push(match part {
                 "first" | "1" => Jump::First,
                 "second" | "2" => Jump::Second,
@@ -411,9 +451,34 @@ fn parse_path(s: &str) -> Option<Path> {
 
 impl DesktopSelector {
     /// Parses a full desktop selector string.
+    ///
+    /// bspwm: `desktop_from_desc()`: `%` makes the rest a name; otherwise the
+    /// last `#` and the last `:` split it, whichever comes later (a `#` before
+    /// the `:` is inside the `MONITOR_SEL`, a `:` before the `#` inside the
+    /// reference), and the modifiers are those after that split.
     pub fn parse(s: &str) -> Option<DesktopSelector> {
+        if let Some(name) = s.strip_prefix('%') {
+            return Some(DesktopSelector {
+                reference: None,
+                descriptor: DesktopDescriptor::Name(name.to_string()),
+                modifiers: DesktopModifiers::default(),
+            });
+        }
+        let mut hash = s.rfind('#');
+        let mut colon = s.rfind(':');
+        if let (Some(h), Some(c)) = (hash, colon) {
+            if h < c {
+                hash = None;
+            } else {
+                colon = None;
+            }
+        }
+        let (reference, start) = match hash {
+            Some(h) => (Some(Box::new(DesktopSelector::parse(&s[..h])?)), h + 1),
+            None => (None, 0),
+        };
         let mut modifiers = DesktopModifiers::default();
-        let rest = strip_modifiers(s, |name, positive| {
+        let rest = strip_modifiers(s, colon.unwrap_or(start), |name, positive| {
             match name {
                 "focused" => modifiers.focused = Some(positive),
                 "active" => modifiers.active = Some(positive),
@@ -433,12 +498,7 @@ impl DesktopSelector {
             true
         })?;
 
-        let (reference, descriptor_str) = rsplit_once_ext(rest, '#');
-        let reference = match reference {
-            Some(r) => Some(Box::new(DesktopSelector::parse(r)?)),
-            None => None,
-        };
-        let descriptor = parse_desktop_descriptor(descriptor_str)?;
+        let descriptor = parse_desktop_descriptor(&rest[start..])?;
 
         Some(DesktopSelector {
             reference,
@@ -458,36 +518,37 @@ fn parse_desktop_descriptor(s: &str) -> Option<DesktopDescriptor> {
         "older" => DesktopDescriptor::Older,
         "newer" => DesktopDescriptor::Newer,
         "focused" => DesktopDescriptor::Focused,
-        _ => {
-            if let Some(name) = s.strip_prefix('%') {
-                return Some(DesktopDescriptor::Name(name.to_string()));
+        // `MONITOR_SEL:(focused|^<n>)`, split at the last `:`.
+        _ => match s.rsplit_once(':') {
+            Some((mon, "focused")) => DesktopDescriptor::FocusedOn(Box::new(MonitorSelector::parse(mon)?)),
+            Some((mon, n)) => {
+                let n = crate::value::parse_index(n)?;
+                DesktopDescriptor::Nth { monitor: Some(Box::new(MonitorSelector::parse(mon)?)), n }
             }
-            // `[MONITOR_SEL:]^<n>` — split on the *last* ':' so a monitor
-            // reference that itself contains a chained `#` reference still
-            // parses (monitor names cannot contain ':', doc/bspwm.1.asciidoc).
-            if let Some(colon) = s.rfind(':') {
-                let (mon, n) = (&s[..colon], &s[colon + 1..]);
-                if let Some(n) = crate::value::parse_index(n) {
-                    let monitor = Some(Box::new(MonitorSelector::parse(mon)?));
-                    return Some(DesktopDescriptor::Nth { monitor, n });
-                }
-            }
-            if let Some(n) = crate::value::parse_index(s) {
-                DesktopDescriptor::Nth { monitor: None, n }
-            } else if let Some(id) = crate::value::parse_id(s) {
-                DesktopDescriptor::Id(bsp_core::id::DesktopId(id))
-            } else {
-                DesktopDescriptor::Name(s.to_string())
-            }
-        }
+            None => DesktopDescriptor::Lookup(s.to_string()),
+        },
     })
 }
 
 impl MonitorSelector {
     /// Parses a full monitor selector string.
+    ///
+    /// bspwm: `monitor_from_desc()`: `%` makes the rest a name; otherwise the
+    /// reference ends at the last `#` and the modifiers follow the descriptor.
     pub fn parse(s: &str) -> Option<MonitorSelector> {
+        if let Some(name) = s.strip_prefix('%') {
+            return Some(MonitorSelector {
+                reference: None,
+                descriptor: MonitorDescriptor::Name(name.to_string()),
+                modifiers: MonitorModifiers::default(),
+            });
+        }
+        let (reference, start) = match s.rfind('#') {
+            Some(h) => (Some(Box::new(MonitorSelector::parse(&s[..h])?)), h + 1),
+            None => (None, 0),
+        };
         let mut modifiers = MonitorModifiers::default();
-        let rest = strip_modifiers(s, |name, positive| {
+        let rest = strip_modifiers(s, start, |name, positive| {
             match name {
                 "focused" => modifiers.focused = Some(positive),
                 "occupied" => modifiers.occupied = Some(positive),
@@ -496,12 +557,7 @@ impl MonitorSelector {
             true
         })?;
 
-        let (reference, descriptor_str) = rsplit_once_ext(rest, '#');
-        let reference = match reference {
-            Some(r) => Some(Box::new(MonitorSelector::parse(r)?)),
-            None => None,
-        };
-        let descriptor = parse_monitor_descriptor(descriptor_str)?;
+        let descriptor = parse_monitor_descriptor(&rest[start..])?;
 
         Some(MonitorSelector {
             reference,
@@ -527,18 +583,7 @@ fn parse_monitor_descriptor(s: &str) -> Option<MonitorDescriptor> {
         "focused" => MonitorDescriptor::Focused,
         "pointed" => MonitorDescriptor::Pointed,
         "primary" => MonitorDescriptor::Primary,
-        _ => {
-            if let Some(name) = s.strip_prefix('%') {
-                return Some(MonitorDescriptor::Name(name.to_string()));
-            }
-            if let Some(n) = crate::value::parse_index(s) {
-                MonitorDescriptor::Nth(n)
-            } else if let Some(id) = crate::value::parse_id(s) {
-                MonitorDescriptor::Id(bsp_core::id::MonitorId(id))
-            } else {
-                MonitorDescriptor::Name(s.to_string())
-            }
-        }
+        _ => MonitorDescriptor::Lookup(s.to_string()),
     })
 }
 
@@ -585,7 +630,7 @@ mod tests {
     fn parses_modifiers_in_any_order() {
         let sel = NodeSelector::parse("any.floating.!local").unwrap();
         assert_eq!(sel.descriptor, NodeDescriptor::Any);
-        assert_eq!(sel.modifiers.state, Some((ClientState::Floating, true)));
+        assert_eq!(sel.modifiers.floating, Some(true));
         assert_eq!(sel.modifiers.local, Some(false));
     }
 
@@ -673,7 +718,122 @@ mod tests {
     #[test]
     fn monitor_selector_parses_name() {
         let sel = MonitorSelector::parse("eDP-1").unwrap();
-        assert_eq!(sel.descriptor, MonitorDescriptor::Name("eDP-1".to_string()));
+        assert_eq!(sel.descriptor, MonitorDescriptor::Lookup("eDP-1".to_string()));
+    }
+
+    #[test]
+    fn keeps_one_option_per_state_as_bspwm_does() {
+        let sel = NodeSelector::parse("any.!floating.!fullscreen").unwrap();
+        assert_eq!((sel.modifiers.floating, sel.modifiers.fullscreen), (Some(false), Some(false)));
+        let sel = NodeSelector::parse("any.below.!above.horizontal.!vertical").unwrap();
+        assert_eq!((sel.modifiers.below, sel.modifiers.above), (Some(true), Some(false)));
+        assert_eq!((sel.modifiers.horizontal, sel.modifiers.vertical), (Some(true), Some(false)));
+        // The leftmost of two tokens for one value wins (bspwm parses right to left).
+        let sel = NodeSelector::parse("any.hidden.!hidden").unwrap();
+        assert_eq!(sel.modifiers.flags, vec![(NodeFlag::Hidden, true)]);
+    }
+
+    #[test]
+    fn parses_modifiers_on_both_sides_of_a_reference() {
+        let sel = NodeSelector::parse("any.local#next.window").unwrap();
+        assert_eq!(sel.descriptor, NodeDescriptor::Cycle(CycleDir::Next));
+        assert_eq!(sel.modifiers.window, Some(true));
+        let reference = sel.reference.unwrap();
+        assert_eq!(reference.descriptor, NodeDescriptor::Any);
+        assert_eq!(reference.modifiers.local, Some(true));
+
+        let sel = NodeSelector::parse("focused.!floating#east").unwrap();
+        assert_eq!(sel.descriptor, NodeDescriptor::Dir(D::East));
+        assert_eq!(sel.reference.unwrap().modifiers.floating, Some(false));
+
+        let sel = DesktopSelector::parse("E.!occupied#next").unwrap();
+        assert_eq!(sel.descriptor, DesktopDescriptor::Cycle(CycleDir::Next));
+        let reference = sel.reference.unwrap();
+        assert_eq!(reference.descriptor, DesktopDescriptor::Lookup("E".to_string()));
+        assert_eq!(reference.modifiers.occupied, Some(false));
+    }
+
+    #[test]
+    fn path_desktop_ends_at_the_last_colon() {
+        for (s, jumps) in [("@eDP-1:^1:/", vec![]), ("@eDP-1:focused:/first", vec![Jump::First])] {
+            let NodeDescriptor::Path(p) = NodeSelector::parse(s).unwrap().descriptor else {
+                panic!("expected Path for {s}");
+            };
+            assert!(p.from_root);
+            assert_eq!(p.jumps, jumps);
+            assert!(matches!(
+                p.desktop.unwrap().descriptor,
+                DesktopDescriptor::Nth { monitor: Some(_), n: 1 } | DesktopDescriptor::FocusedOn(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn path_keeps_hashes_and_modifiers_of_its_desktop() {
+        // bspwm `node_from_desc()`'s own examples.
+        let sel = NodeSelector::parse("newest#@prev#older:/1/2").unwrap();
+        assert_eq!(sel.reference.unwrap().descriptor, NodeDescriptor::Newest);
+        let NodeDescriptor::Path(p) = sel.descriptor else { panic!("expected Path") };
+        assert_eq!(p.jumps, vec![Jump::First, Jump::Second]);
+        let desktop = p.desktop.unwrap();
+        assert_eq!(desktop.descriptor, DesktopDescriptor::Older);
+        assert_eq!(desktop.reference.unwrap().descriptor, DesktopDescriptor::Cycle(CycleDir::Prev));
+
+        let sel = NodeSelector::parse("@next.occupied:/#any.descendant_of.window").unwrap();
+        assert_eq!(sel.descriptor, NodeDescriptor::Any);
+        assert_eq!((sel.modifiers.descendant_of, sel.modifiers.window), (Some(true), Some(true)));
+        let NodeDescriptor::Path(p) = sel.reference.unwrap().descriptor else { panic!("expected Path") };
+        assert_eq!(p.desktop.unwrap().modifiers.occupied, Some(true));
+
+        let sel = NodeSelector::parse("@next.occupied:/first.leaf").unwrap();
+        assert_eq!(sel.modifiers.leaf, Some(true));
+    }
+
+    #[test]
+    fn desktop_selector_parses_monitor_focused() {
+        let sel = DesktopSelector::parse("HDMI-A-1:focused").unwrap();
+        let DesktopDescriptor::FocusedOn(monitor) = sel.descriptor else { panic!("expected FocusedOn") };
+        assert_eq!(monitor.descriptor, MonitorDescriptor::Lookup("HDMI-A-1".to_string()));
+        // Modifiers before the `:` are the monitor's, after it the desktop's.
+        let sel = DesktopSelector::parse("HDMI-A-1.occupied:focused.!urgent").unwrap();
+        assert_eq!(sel.modifiers.urgent, Some(false));
+        let DesktopDescriptor::FocusedOn(monitor) = sel.descriptor else { panic!("expected FocusedOn") };
+        assert_eq!(monitor.modifiers.occupied, Some(true));
+        // bspwm's examples: a `#` inside the MONITOR_SEL, a `:` inside the reference.
+        let sel = DesktopSelector::parse("primary#next:focused").unwrap();
+        assert!(sel.reference.is_none());
+        let DesktopDescriptor::FocusedOn(monitor) = sel.descriptor else { panic!("expected FocusedOn") };
+        assert_eq!(monitor.reference.unwrap().descriptor, MonitorDescriptor::Primary);
+        let sel = DesktopSelector::parse("DisplayPort-1:focused#next.local").unwrap();
+        assert_eq!(sel.descriptor, DesktopDescriptor::Cycle(CycleDir::Next));
+        assert_eq!(sel.modifiers.local, Some(true));
+        assert!(matches!(sel.reference.unwrap().descriptor, DesktopDescriptor::FocusedOn(_)));
+    }
+
+    #[test]
+    fn numeric_text_is_looked_up_not_fixed_as_an_id() {
+        assert_eq!(
+            DesktopSelector::parse("3").unwrap().descriptor,
+            DesktopDescriptor::Lookup("3".to_string())
+        );
+        assert_eq!(
+            MonitorSelector::parse("^2").unwrap().descriptor,
+            MonitorDescriptor::Lookup("^2".to_string())
+        );
+    }
+
+    #[test]
+    fn percent_takes_the_rest_as_a_name_only_at_the_start() {
+        let sel = DesktopSelector::parse("%a.b#c").unwrap();
+        assert_eq!(sel.descriptor, DesktopDescriptor::Name("a.b#c".to_string()));
+        assert!(sel.reference.is_none());
+        // After a `#`, `%` is part of the text, as in bspwm.
+        let sel = DesktopSelector::parse("focused#%3").unwrap();
+        assert_eq!(sel.descriptor, DesktopDescriptor::Lookup("%3".to_string()));
+        assert_eq!(
+            MonitorSelector::parse("%eDP-1.x").unwrap().descriptor,
+            MonitorDescriptor::Name("eDP-1.x".to_string())
+        );
     }
 
     #[test]

@@ -3,9 +3,9 @@
 //!
 //! Events go to the same seat as a physical mouse — through
 //! `crate::input::pointer_motion_to`/`deliver_button` — so click-to-focus
-//! and `pointer_action` bindings see them exactly like real input. It is
-//! offered to every client for now; restricting it (like virtual
-//! keyboard) waits for security-context.
+//! and `pointer_action` bindings see them exactly like real input. Only
+//! privileged clients (not sandboxed, `crate::state::is_privileged`) see
+//! the global.
 
 use std::sync::Mutex;
 
@@ -32,8 +32,26 @@ pub struct PointerData {
 struct Pending {
     time: u32,
     source: Option<AxisSource>,
-    /// `(axis, value, discrete steps, stopped)` per axis.
+    /// `(axis, value, discrete steps, stopped)`, at most one per axis.
     axes: Vec<(Axis, f64, Option<i32>, bool)>,
+}
+
+impl Pending {
+    /// Adds one axis event. Events on an axis already seen merge the way
+    /// `AxisFrame` combines them (values add up, the last discrete count
+    /// wins, a stop stays), so a client that never sends `frame` cannot
+    /// grow the list.
+    fn add(&mut self, time: u32, axis: Axis, value: f64, discrete: Option<i32>, stopped: bool) {
+        self.time = time;
+        match self.axes.iter_mut().find(|(a, ..)| *a == axis) {
+            Some(entry) => {
+                entry.1 += value;
+                entry.2 = discrete.or(entry.2);
+                entry.3 |= stopped;
+            }
+            None => self.axes.push((axis, value, discrete, stopped)),
+        }
+    }
 }
 
 fn axis_of(axis: WEnum<wl_pointer::Axis>) -> Option<Axis> {
@@ -131,8 +149,7 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerV1, PointerData, State<Bd
                     return;
                 };
                 if let Ok(mut pending) = data.inner.lock() {
-                    pending.time = time;
-                    pending.axes.push((axis, value, None, false));
+                    pending.add(time, axis, value, None, false);
                 }
             }
             Request::AxisDiscrete { time, axis, value, discrete } => {
@@ -141,8 +158,7 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerV1, PointerData, State<Bd
                     return;
                 };
                 if let Ok(mut pending) = data.inner.lock() {
-                    pending.time = time;
-                    pending.axes.push((axis, value, Some(discrete), false));
+                    pending.add(time, axis, value, Some(discrete), false);
                 }
             }
             Request::AxisStop { time, axis } => {
@@ -151,8 +167,7 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerV1, PointerData, State<Bd
                     return;
                 };
                 if let Ok(mut pending) = data.inner.lock() {
-                    pending.time = time;
-                    pending.axes.push((axis, 0.0, None, true));
+                    pending.add(time, axis, 0.0, None, true);
                 }
             }
             Request::AxisSource { axis_source } => {
@@ -182,13 +197,12 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerV1, PointerData, State<Bd
                     frame = frame.source(source);
                 }
                 for (axis, value, discrete, stopped) in pending.axes {
+                    frame = frame.value(axis, value);
+                    if let Some(steps) = discrete {
+                        frame = frame.v120(axis, steps.saturating_mul(120));
+                    }
                     if stopped {
                         frame = frame.stop(axis);
-                    } else {
-                        frame = frame.value(axis, value);
-                        if let Some(steps) = discrete {
-                            frame = frame.v120(axis, steps * 120);
-                        }
                     }
                 }
                 let seat_pointer = state.pointer.clone();
@@ -197,5 +211,24 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerV1, PointerData, State<Bd
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_events_without_a_frame_merge_per_axis() {
+        let mut pending = Pending::default();
+        for _ in 0..1000 {
+            pending.add(1, Axis::Vertical, 1.0, Some(1), false);
+            pending.add(2, Axis::Horizontal, 0.5, None, false);
+        }
+        pending.add(3, Axis::Vertical, 0.0, None, true);
+        assert_eq!(pending.axes.len(), 2);
+        assert_eq!(pending.time, 3);
+        assert_eq!(pending.axes[0], (Axis::Vertical, 1000.0, Some(1), true));
+        assert_eq!(pending.axes[1], (Axis::Horizontal, 500.0, None, false));
     }
 }

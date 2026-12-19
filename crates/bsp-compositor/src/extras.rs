@@ -52,8 +52,9 @@ pub struct Extras {
     _keyboard_grab: XWaylandKeyboardGrabState,
     _gestures: PointerGesturesState,
     _tablet: TabletManagerState,
-    /// The deadline (µs, monotonic) the armed commit-timing timer waits for.
-    commit_timer_at: Option<u64>,
+    /// The deadline (µs, monotonic) the armed commit-timing timer waits
+    /// for, and that timer.
+    commit_timer: Option<(u64, smithay::reexports::calloop::RegistrationToken)>,
 }
 
 impl Extras {
@@ -71,7 +72,7 @@ impl Extras {
             _keyboard_grab: XWaylandKeyboardGrabState::new::<State<Bd>>(display),
             _gestures: PointerGesturesState::new::<State<Bd>>(display),
             _tablet: TabletManagerState::new::<State<Bd>>(display),
-            commit_timer_at: None,
+            commit_timer: None,
         }
     }
 }
@@ -280,20 +281,21 @@ pub fn arm_commit_timers<Bd: Backend + 'static>(state: &mut State<Bd>) {
     };
     let target: Time<Monotonic> = deadline.into();
     let at = target.as_micros();
-    if state.protocols.extras.commit_timer_at.is_some_and(|armed| armed <= at) {
+    if state.protocols.extras.commit_timer.is_some_and(|(armed, _)| armed <= at) {
         return;
     }
-    state.protocols.extras.commit_timer_at = Some(at);
+    // An earlier deadline replaces the armed timer.
+    if let Some((_, token)) = state.protocols.extras.commit_timer.take() {
+        state.handle.remove(token);
+    }
     let delay = Time::elapsed(&state.clock.now(), target);
     let armed = state.handle.insert_source(Timer::from_duration(delay), |_, _, state| {
-        state.protocols.extras.commit_timer_at = None;
+        state.protocols.extras.commit_timer = None;
         release_barriers(state, false);
         state.backend_data.queue_redraw();
         TimeoutAction::Drop
     });
-    if armed.is_err() {
-        state.protocols.extras.commit_timer_at = None;
-    }
+    state.protocols.extras.commit_timer = armed.ok().map(|token| (at, token));
 }
 
 impl<Bd: Backend + 'static> State<Bd> {

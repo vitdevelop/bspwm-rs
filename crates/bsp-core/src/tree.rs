@@ -1108,6 +1108,10 @@ impl Tree {
                     None => self.root = Some(n),
                 }
                 self.node_mut(n).parent = p;
+                // The receptacle is freed, so `focus` must not keep naming it.
+                if self.focus == Some(f_id) {
+                    self.focus = None;
+                }
                 self.free_slot(f_id);
                 f = None;
             }
@@ -1535,14 +1539,19 @@ impl Tree {
         }
 
         let node = self.node(id);
-        let ratio = if node.split_type == SplitType::Vertical {
+        let (divisor, ratio) = if node.split_type == SplitType::Vertical {
             let position = node.rect.x as f64 + node.split_ratio * node.rect.width as f64;
-            (position - rect.x as f64) / rect.width as f64
+            (rect.width, (position - rect.x as f64) / rect.width as f64)
         } else {
             let position = node.rect.y as f64 + node.split_ratio * node.rect.height as f64;
-            (position - rect.y as f64) / rect.height as f64
+            (rect.height, (position - rect.y as f64) / rect.height as f64)
         };
-        let ratio = ratio.clamp(0.0, 1.0);
+        // An empty rectangle has no fence position to keep: leave the ratio.
+        let ratio = if divisor > 0 && ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            node.split_ratio
+        };
         self.node_mut(id).split_ratio = ratio;
 
         let (first, second) = {
@@ -1711,8 +1720,8 @@ impl Tree {
         let Some(client) = self.node_mut(id).client.as_mut() else {
             return false;
         };
-        client.floating_rectangle.x += dx;
-        client.floating_rectangle.y += dy;
+        client.floating_rectangle.x = client.floating_rectangle.x.saturating_add(dx);
+        client.floating_rectangle.y = client.floating_rectangle.y.saturating_add(dy);
         true
     }
 
@@ -1803,32 +1812,30 @@ impl Tree {
         let mut width = rect.width;
         let mut height = rect.height;
         if relative {
-            width += dx
-                * if handle.left() {
-                    -1
-                } else if handle.right() {
-                    1
-                } else {
-                    0
-                };
-            height += dy
-                * if handle.top() {
-                    -1
-                } else if handle.bottom() {
-                    1
-                } else {
-                    0
-                };
+            width = width.saturating_add(dx.saturating_mul(if handle.left() {
+                -1
+            } else if handle.right() {
+                1
+            } else {
+                0
+            }));
+            height = height.saturating_add(dy.saturating_mul(if handle.top() {
+                -1
+            } else if handle.bottom() {
+                1
+            } else {
+                0
+            }));
         } else {
             if handle.left() {
-                width = rect.x + rect.width - dx;
+                width = rect.x.saturating_add(rect.width).saturating_sub(dx);
             } else if handle.right() {
-                width = dx - rect.x;
+                width = dx.saturating_sub(rect.x);
             }
             if handle.top() {
-                height = rect.y + rect.height - dy;
+                height = rect.y.saturating_add(rect.height).saturating_sub(dy);
             } else if handle.bottom() {
-                height = dy - rect.y;
+                height = dy.saturating_sub(rect.y);
             }
         }
         width = width.max(1);
@@ -1837,10 +1844,10 @@ impl Tree {
         let mut x = rect.x;
         let mut y = rect.y;
         if handle.left() {
-            x += rect.width - width;
+            x = x.saturating_add(rect.width.saturating_sub(width));
         }
         if handle.top() {
-            y += rect.height - height;
+            y = y.saturating_add(rect.height.saturating_sub(height));
         }
         let Some(client) = self.node_mut(id).client.as_mut() else {
             return false;
@@ -2152,11 +2159,11 @@ impl Tree {
                     } else {
                         window_gap
                     };
-                    let bleed = wg + 2 * bw;
+                    let bleed = wg.saturating_add(bw.saturating_mul(2));
                     let mut r = rect;
-                    r.width = if bleed < r.width { r.width - bleed } else { 1 };
+                    r.width = if bleed < r.width { r.width.saturating_sub(bleed) } else { 1 };
                     r.height = if bleed < r.height {
-                        r.height - bleed
+                        r.height.saturating_sub(bleed)
                     } else {
                         1
                     };
@@ -2165,8 +2172,8 @@ impl Tree {
                         r.width = r.width.min(f.width);
                         r.height = r.height.min(f.height);
                         if options.center_pseudo_tiled {
-                            r.x = rect.x - bw + (rect.width - wg - r.width) / 2;
-                            r.y = rect.y - bw + (rect.height - wg - r.height) / 2;
+                            r.x = rect.x.saturating_sub(bw).saturating_add(rect.width.saturating_sub(wg).saturating_sub(r.width) / 2);
+                            r.y = rect.y.saturating_sub(bw).saturating_add(rect.height.saturating_sub(wg).saturating_sub(r.height) / 2);
                         }
                     }
                     r
@@ -2647,6 +2654,58 @@ mod tests {
         t.adjust_ratios(Some(root), Rect::new(-100, 0, 300, 100));
 
         assert!((t.node(root).split_ratio - (200.0 / 300.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn adjust_ratios_keeps_the_ratio_for_an_empty_rectangle() {
+        let s = settings();
+        let mut t = Tree::new();
+        let a = insert_client(&mut t, &s, None, 1);
+        let _b = insert_client(&mut t, &s, Some(a), 2);
+        let root = t.root.unwrap();
+        t.node_mut(root).split_type = SplitType::Vertical;
+        t.node_mut(root).split_ratio = 0.4;
+        t.node_mut(root).rect = Rect::new(0, 0, 0, 0);
+
+        t.adjust_ratios(Some(root), Rect::new(0, 0, 0, 100));
+
+        assert_eq!(t.node(root).split_ratio, 0.4);
+    }
+
+    #[test]
+    fn move_and_resize_floating_saturate_instead_of_overflowing() {
+        let s = settings();
+        let mut t = Tree::new();
+        let mut c = Client::new(WindowId(1), 1);
+        c.state = ClientState::Floating;
+        c.floating_rectangle = Rect::new(i32::MAX - 1, 0, 100, 100);
+        let n = t.new_client_node(&s, c);
+        t.insert_node(&s, n, None);
+
+        assert!(t.move_floating(n, i32::MAX, 0));
+        assert_eq!(
+            t.node(n).client.as_ref().unwrap().floating_rectangle.x,
+            i32::MAX
+        );
+        assert!(t.resize_node(n, ResizeHandle::BottomRight, i32::MAX, i32::MAX, true));
+        let fr = t.node(n).client.as_ref().unwrap().floating_rectangle;
+        assert_eq!((fr.width, fr.height), (i32::MAX, i32::MAX));
+    }
+
+    #[test]
+    fn insert_into_a_focused_receptacle_moves_focus_to_the_new_node() {
+        // bspwm: src/tree.c insert_node(), the `IS_RECEPTACLE(f)` branch
+        // frees `f`; the focus must not keep naming it.
+        let s = settings();
+        let mut t = Tree::new();
+        let r = t.new_node(&s);
+        t.insert_node(&s, r, None);
+        t.focus = Some(r);
+
+        let c = client(&mut t, &s, 1);
+        t.insert_node(&s, c, Some(r));
+
+        assert_eq!(t.focus, Some(c));
     }
 
     // ---- find_fence / resize_node / move_floating ------------------------

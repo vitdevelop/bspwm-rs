@@ -78,10 +78,12 @@ impl<Bd: Backend + 'static> PointerConstraintsHandler for State<Bd> {
         let Some(window) = self.window_for_surface(surface) else {
             return;
         };
-        let Some(origin) = self.space.element_location(&window) else {
+        // The hint is surface-local; the space places the window's geometry,
+        // which starts `geometry().loc` into the surface (client-side shadows).
+        let Some(loc) = self.space.element_location(&window) else {
             return;
         };
-        pointer.set_location(origin.to_f64() + hint);
+        pointer.set_location((loc - window.geometry().loc).to_f64() + hint);
     }
 }
 smithay::delegate_pointer_constraints!(@<Bd: Backend + 'static> State<Bd>);
@@ -180,16 +182,18 @@ pub fn relative_motion<Bd: Backend + 'static>(
     }
     pointer.motion(
         state,
-        under,
+        under.clone(),
         &MotionEvent {
             location,
             serial: SERIAL_COUNTER.next_serial(),
             time,
         },
     );
+    // The same focus as the motion's, as anvil does: Smithay keeps the one
+    // passed here as the focus a grab restores when it ends.
     pointer.relative_motion(
         state,
-        None,
+        under,
         &RelativeMotionEvent {
             delta,
             delta_unaccel,

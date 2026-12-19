@@ -13,6 +13,7 @@ use crate::binding::{self, Chord};
 use crate::dispatch::{self, Dispatch};
 use crate::expand;
 use crate::lexer;
+use crate::matcher::Cycle;
 
 /// Resolves the sxhkdrc path sxhkd itself would use, given
 /// `XDG_CONFIG_HOME` and `HOME` (`None` for an unset variable): `$XDG_
@@ -53,6 +54,9 @@ pub struct LoadedHotkey {
     /// Where (and, for [`Dispatch::InlineBspc`], how) to run its
     /// command.
     pub dispatch: Dispatch,
+    /// Set when the chord has no `{}` sequence but the command has one:
+    /// the expanded hotkeys share a chain and take turns firing.
+    pub cycle: Option<Cycle>,
 }
 
 /// Loads every hotkey in `contents` (a whole sxhkdrc file's text),
@@ -73,13 +77,29 @@ pub struct LoadedHotkey {
 pub fn load(contents: &str) -> Vec<LoadedHotkey> {
     let mut hotkeys = Vec::new();
     for raw in lexer::parse(contents) {
+        let first = hotkeys.len();
+        let mut last_chain = String::new();
+        let mut num_same = 0usize;
         for expanded in expand::expand(&raw.chain, &raw.command) {
             if let Ok(chords) = binding::parse_chain(&expanded.chain) {
                 hotkeys.push(LoadedHotkey {
                     chords,
                     dispatch: dispatch::classify(&expanded.command),
                     command: expanded.command,
+                    cycle: None,
                 });
+                if expanded.chain == last_chain {
+                    num_same += 1;
+                }
+            }
+            last_chain = expanded.chain;
+        }
+        // `process_hotkey()`: the last `num_same + 1` hotkeys cycle.
+        if num_same > 0 {
+            let period = num_same + 1;
+            let start = hotkeys.len().saturating_sub(period).max(first);
+            for (delay, hk) in hotkeys[start..].iter_mut().enumerate() {
+                hk.cycle = Some(Cycle { delay, period });
             }
         }
     }
@@ -90,6 +110,7 @@ pub fn load(contents: &str) -> Vec<LoadedHotkey> {
 mod tests {
     use super::*;
     use crate::binding::{Key, Modifier};
+    use crate::matcher::KeyEvent;
 
     #[test]
     fn resolve_path_prefers_xdg_config_home() {
@@ -171,5 +192,30 @@ mod tests {
         let hotkeys = load("super + w ; h\n\tbspc node -f west\n");
         assert_eq!(hotkeys[0].chords.len(), 2);
         assert!(matches!(hotkeys[0].chords[1].key, Some(Key::Keysym(_))));
+    }
+
+    #[test]
+    fn a_command_sequence_under_one_chord_cycles() {
+        let hotkeys = load("super + m\n\tbspc desktop -l {monocle,tiled}\n");
+        assert_eq!(hotkeys.len(), 2);
+        assert_eq!(hotkeys[0].cycle, Some(Cycle { delay: 0, period: 2 }));
+        assert_eq!(hotkeys[1].cycle, Some(Cycle { delay: 1, period: 2 }));
+        let mut m = crate::matcher::Matcher::from_hotkeys(&hotkeys);
+        let ev = KeyEvent {
+            key: hotkeys[0].chords[0].key.unwrap(),
+            modifiers: [Modifier::Super].into_iter().collect(),
+            pressed: true,
+        };
+        let fired: Vec<_> = (0..3).map(|_| m.feed(&ev)).collect();
+        assert_eq!(
+            fired,
+            [0, 1, 0].map(|index| crate::matcher::Outcome::Fire { index })
+        );
+    }
+
+    #[test]
+    fn paired_sequences_do_not_cycle() {
+        let hotkeys = load("super + {h,j}\n\tbspc node -f {west,south}\n");
+        assert!(hotkeys.iter().all(|h| h.cycle.is_none()));
     }
 }

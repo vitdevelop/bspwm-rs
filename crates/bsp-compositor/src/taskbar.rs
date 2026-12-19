@@ -105,7 +105,8 @@ pub fn collect<Bd: Backend + 'static>(state: &State<Bd>) -> Vec<WinInfo> {
 fn title_and_app_id(window: &Window) -> (String, String) {
     if let Some(x11) = window.x11_surface() {
         // X11: the title and `WM_CLASS` class stand in for title/app id.
-        return (x11.title(), x11.class());
+        let wire = |s: String| crate::protocols::wire_str(&s).to_owned();
+        return (wire(x11.title()), wire(x11.class()));
     }
     let Some(toplevel) = window.toplevel() else {
         return Default::default();

@@ -286,16 +286,8 @@ pub(crate) fn sync_keyboard_focus<Bd: Backend + 'static>(state: &mut State<Bd>) 
         }
         return;
     }
-    if let Some(surface) = current.as_ref().and_then(|t| t.wl_surface()) {
-        // A destroyed surface owns nothing: without the `alive()` check a
-        // closed launcher kept the keyboard for good.
-        if smithay::reexports::wayland_server::Resource::is_alive(&*surface)
-            && crate::layers::holds_exclusive_focus(state, &surface)
-        {
-            // An exclusive layer surface owns focus. A clicked `on_demand` panel such as
-            // waybar does not keep it: focus returns to the tree's.
-            return;
-        }
+    if exclusive_layer_has_keyboard(state, current.as_ref()) {
+        return;
     }
     // A desktop with windows but no focused node (its focus was cleared)
     // gets its most recent window back.
@@ -320,6 +312,19 @@ pub(crate) fn sync_keyboard_focus<Bd: Backend + 'static>(state: &mut State<Bd>) 
         tracing::debug!("keyboard focus follows the focused node");
         keyboard.set_focus(state, wanted, SERIAL_COUNTER.next_serial());
     }
+}
+
+/// Whether `current` (the keyboard's focus) is a live layer surface with
+/// exclusive keyboard interactivity (a launcher such as fuzzel): it keeps the
+/// keyboard until it goes away (`layer_destroyed` then calls
+/// [`sync_keyboard_focus`]). A clicked `on_demand` panel such as waybar does
+/// not keep it: focus returns to the tree's.
+fn exclusive_layer_has_keyboard<Bd: Backend + 'static>(state: &State<Bd>, current: Option<&crate::focus::FocusTarget>) -> bool {
+    // A destroyed surface owns nothing: without the `alive()` check a closed
+    // launcher kept the keyboard for good.
+    current.and_then(|t| t.wl_surface()).is_some_and(|surface| {
+        smithay::reexports::wayland_server::Resource::is_alive(&*surface) && crate::layers::holds_exclusive_focus(state, &surface)
+    })
 }
 
 /// Warps the pointer to `location` (global logical coordinates) and tells
@@ -598,9 +603,11 @@ pub(crate) fn set_focus<Bd: Backend + 'static>(
     let Some(keyboard) = state.seat.get_keyboard() else {
         return;
     };
-    // Locked: the node is focused in the tree, but the keyboard stays with
-    // the lock surface; `sync_keyboard_focus` gives the window it after unlock.
-    if state.protocols.session_lock.locked {
+    // Locked, or a launcher holds the keyboard: the node is focused in the
+    // tree, but the keyboard stays with the lock or layer surface;
+    // `sync_keyboard_focus` gives the window it after unlock or once the
+    // layer surface is gone.
+    if state.protocols.session_lock.locked || exclusive_layer_has_keyboard(state, keyboard.current_focus().as_ref()) {
         sync_keyboard_focus(state);
         return;
     }
@@ -625,8 +632,9 @@ pub fn focus_node<Bd: Backend + 'static>(state: &mut State<Bd>, mi: usize, di: u
     let Some(keyboard) = state.seat.get_keyboard() else {
         return;
     };
-    // Locked: a window mapped behind the lock must not take the keyboard.
-    if state.protocols.session_lock.locked {
+    // Locked: a window mapped behind the lock must not take the keyboard,
+    // nor one mapped while a launcher holds it.
+    if state.protocols.session_lock.locked || exclusive_layer_has_keyboard(state, keyboard.current_focus().as_ref()) {
         sync_keyboard_focus(state);
         return;
     }

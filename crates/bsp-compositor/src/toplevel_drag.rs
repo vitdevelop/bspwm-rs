@@ -154,7 +154,12 @@ pub fn follow<Bd: Backend + 'static>(state: &mut State<Bd>) {
         return;
     };
     let pointer = state.pointer.current_location();
-    let (dx, dy) = (pointer.x.round() as i32 - x_offset - rect.x, pointer.y.round() as i32 - y_offset - rect.y);
+    // The offsets are the client's, any `i32`: saturate rather than
+    // overflow (`rect.x + dx` then stays in range for `move_floating`).
+    let (dx, dy) = (
+        (pointer.x.round() as i32).saturating_sub(x_offset).saturating_sub(rect.x),
+        (pointer.y.round() as i32).saturating_sub(y_offset).saturating_sub(rect.y),
+    );
     if (dx, dy) != (0, 0) && state.wm.monitors[mi].desktops[di].tree.move_floating(node, dx, dy) {
         // Moved by the one sync at the end of this event-loop turn.
         state.request_sync();

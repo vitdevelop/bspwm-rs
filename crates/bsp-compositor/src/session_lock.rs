@@ -6,7 +6,8 @@
 //!
 //! - once a client's `lock` request is accepted, *every* output shows only
 //!   that client's lock surface for the output (black until it has one);
-//!   no window, panel or border is drawn (`crate::render::output_elements`);
+//!   no window, panel or border is drawn (`crate::render::output_elements`),
+//!   on an output that appears while locked too;
 //! - all keyboard and pointer input goes to the lock surface only —
 //!   sxhkdrc bindings and pointer bindings are off; the hardcoded emergency
 //!   keys (quit, VT switch) still work;
@@ -57,9 +58,19 @@ fn data(output: &Output) -> &OutputLock {
     output.user_data().get_or_insert_threadsafe(OutputLock::default)
 }
 
-/// Whether `output` currently shows only a lock screen.
+/// Whether `output` currently shows only a lock screen. For a caller that
+/// has no `State` (screen capture); rendering for scan-out goes by
+/// `SessionLock::locked` itself. Only the DRM backend captures this way.
+#[cfg_attr(not(feature = "real"), allow(dead_code))]
 pub fn is_locked(output: &Output) -> bool {
     data(output).locked.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Gives a new output the session's lock state: one that appears while
+/// locked shows only the lock screen (black until the locker gives it a
+/// surface). Every place that creates an `Output` calls this.
+pub fn output_added<Bd: Backend + 'static>(state: &State<Bd>, output: &Output) {
+    data(output).locked.store(state.protocols.session_lock.locked, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// `output`'s lock surface, if it has one.

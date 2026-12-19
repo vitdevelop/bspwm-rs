@@ -170,7 +170,9 @@ impl DrmData {
                     Some((status, location)) => crate::cursor::cursor_elements(gles, &mut self.cursor_images, status, location, scale),
                     None => Vec::new(),
                 };
-                let elements = crate::render::output_elements(output, request.space, request.wm, gles, cursor)
+                // No `State` here: the output's own copy of the lock state.
+                let locked = crate::session_lock::is_locked(output);
+                let elements = crate::render::output_elements(output, request.space, request.wm, locked, gles, cursor)
                     .ok_or_else(|| "output has no elements yet".to_string())?;
                 (elements, mode.size)
             }
@@ -364,13 +366,23 @@ impl Backend for DrmData {
         let written = write_gamma_lut(drm, crtc, ramp);
         // Remembered even when the write failed (a client updates its ramp while
         // another session owns the display): it is written again after the resume.
+        let mut remembered = false;
         if let Some(id) = output.user_data().get::<UdevOutputId>() {
             if let Some(surface) = self.backends.get_mut(&id.device_id).and_then(|d| d.surfaces.get_mut(&id.crtc)) {
                 surface.gamma = ramp.map(<[u16]>::to_vec);
                 surface.regamma = written.is_err() && ramp.is_some();
+                remembered = true;
             }
         }
-        written
+        // Paused, the ramp is only deferred: a `failed` would make the client
+        // drop its control, and with it the remembered ramp.
+        match written {
+            Err(err) if remembered && !self.session.is_active() => {
+                tracing::debug!(output = output.name(), "gamma ramp kept for the resume: {err}");
+                Ok(())
+            }
+            written => written,
+        }
     }
 
     fn queue_redraw(&mut self) {
@@ -526,8 +538,17 @@ fn write_gamma_lut(drm: &DrmDevice, crtc: crtc::Handle, ramp: Option<&[u16]>) ->
         }
     };
     tracing::debug!(size, reset = ramp.is_none(), "writing the gamma LUT");
-    drm.set_property(crtc, lut_prop, value)
-        .map_err(|err| format!("setting GAMMA_LUT failed: {err}"))
+    let set = drm
+        .set_property(crtc, lut_prop, value)
+        .map_err(|err| format!("setting GAMMA_LUT failed: {err}"));
+    // The CRTC holds its own reference to the blob once it is set; ours would
+    // stay allocated in the kernel until the device is closed.
+    if value != 0 {
+        if let Err(err) = drm_ffi::mode::destroy_property_blob(drm.as_fd(), value as u32) {
+            tracing::debug!("destroying the LUT blob failed: {err}");
+        }
+    }
+    set
 }
 
 /// A DRM mode as `bsp-ipc`'s [`OutputMode`] (pixel size, millihertz).
@@ -677,6 +698,8 @@ struct SurfaceData {
     gamma: Option<Vec<u16>>,
     /// Write `gamma` again once the first frame after a resume has scanned out.
     regamma: bool,
+    /// A retry timer for a failed render is armed (`reschedule`).
+    retry_armed: bool,
 }
 
 impl State<DrmData> {
@@ -850,7 +873,15 @@ impl State<DrmData> {
 
     /// Scans `node`'s connectors for hotplug changes, dispatching each
     /// to [`Self::connector_connected`]/[`Self::connector_disconnected`].
+    ///
+    /// Not while the session is paused: no output can be set up then, and the
+    /// scanner would not report the connector again. `ActivateSession` scans
+    /// every device instead.
     fn device_changed(&mut self, node: DrmNode) {
+        if !self.backend_data.session.is_active() {
+            tracing::debug!(%node, "connector scan deferred until the session is active");
+            return;
+        }
         let Some(device) = self.backend_data.backends.get_mut(&node) else {
             return;
         };
@@ -936,8 +967,6 @@ impl State<DrmData> {
                 model,
             },
         );
-        let global = output.create_global::<State<DrmData>>(&self.display_handle);
-        output.user_data().insert_if_missing(|| crate::lifecycle::OutputGlobal(global));
         // bspwm: monitors are laid out however RandR reports them;
         // there is no RandR here yet (`bspc output`'s `-p`/`--position`,
         // `docs/bsp-ipc.md` Hardware backend progress, is parsed but not wired to
@@ -950,8 +979,28 @@ impl State<DrmData> {
         let position = (x, 0).into();
         output.set_preferred(wl_mode);
         output.change_current_state(Some(wl_mode), Some(Transform::Normal), None, Some(position));
-        self.space.map_output(&output, position);
         output.user_data().insert_if_missing(|| UdevOutputId { crtc, device_id: node });
+
+        // Before the output is announced anywhere: if the CRTC cannot be set
+        // up, nothing (global, space mapping, monitor) is left of it.
+        let drm_output = match device.drm_output_manager.initialize_output::<_, DrmRenderElements<'_>>(
+            crtc,
+            drm_mode,
+            &[connector.handle()],
+            &output,
+            None,
+            &mut renderer,
+            &Default::default(),
+        ) {
+            Ok(drm_output) => drm_output,
+            Err(err) => {
+                tracing::warn!(output_name, "failed to initialize the DRM output: {err}");
+                return;
+            }
+        };
+        let global = output.create_global::<State<DrmData>>(&self.display_handle);
+        output.user_data().insert_if_missing(|| crate::lifecycle::OutputGlobal(global));
+        self.space.map_output(&output, position);
 
         let rect = Rect::new(position.x, position.y, wl_mode.size.w, wl_mode.size.h);
         // bspwm: an output that comes back shows its old (unwired) monitor again.
@@ -978,21 +1027,6 @@ impl State<DrmData> {
             added = Some(bsp_ipc::report::Event::MonitorAdd { id: monitor_id.0, name: output_name.clone(), geometry: rect });
         }
 
-        let drm_output = match device.drm_output_manager.initialize_output::<_, DrmRenderElements<'_>>(
-            crtc,
-            drm_mode,
-            &[connector.handle()],
-            &output,
-            None,
-            &mut renderer,
-            &Default::default(),
-        ) {
-            Ok(drm_output) => drm_output,
-            Err(err) => {
-                tracing::warn!(output_name, "failed to initialize the DRM output: {err}");
-                return;
-            }
-        };
         device.surfaces.insert(
             crtc,
             SurfaceData {
@@ -1005,8 +1039,10 @@ impl State<DrmData> {
                 drm_output,
                 gamma: None,
                 regamma: false,
+                retry_armed: false,
             },
         );
+        crate::session_lock::output_added(self, &output);
         self.adapter.hw.outputs.push(crate::hardware::HwOutput {
             name: output_name.clone(),
             modes: connector.modes().iter().map(|m| output_mode_of(*m)).collect(),
@@ -1176,7 +1212,8 @@ impl State<DrmData> {
             return false;
         };
         // No cursor: it would stay drawn over the next session's picture.
-        let Some(elements) = crate::render::output_elements(&output, &self.space, &self.wm, &mut renderer, Vec::new()) else {
+        let locked = self.protocols.session_lock.locked;
+        let Some(elements) = crate::render::output_elements(&output, &self.space, &self.wm, locked, &mut renderer, Vec::new()) else {
             return false;
         };
         let result = match surface.drm_output.render_frame(&mut renderer, &elements, crate::render::CLEAR_COLOR, FrameFlags::empty()) {
@@ -1281,8 +1318,7 @@ impl State<DrmData> {
             }
         }
         for (node, crtc) in due {
-            let now = self.clock.now();
-            self.render_surface(node, crtc, now);
+            self.render_surface(node, crtc);
         }
     }
 
@@ -1290,11 +1326,10 @@ impl State<DrmData> {
     /// builds the element list via `crate::render::output_elements`
     /// (shared with the winit backend), calls `DrmOutput::render_frame`,
     /// and `queue_frame`s it for scanout only if something actually
-    /// changed (an empty frame is not queued — `frame_finish` above is
-    /// only reachable once a frame *was* queued, so a no-damage frame
-    /// simply reschedules itself here instead, matching anvil's own
-    /// `render_surface` reschedule-on-no-damage path).
-    fn render_surface(&mut self, node: DrmNode, crtc: crtc::Handle, frame_target: smithay::utils::Time<smithay::utils::Monotonic>) {
+    /// changed (an empty frame is not queued, and nothing waits for it:
+    /// the next redraw request renders again). A failed render is retried
+    /// by [`Self::reschedule`].
+    fn render_surface(&mut self, node: DrmNode, crtc: crtc::Handle) {
         // Paused (switched to another VT): the DRM device is not ours to
         // touch, and rescheduling would only spin on "device paused"
         // errors — the session's resume handler re-kicks rendering.
@@ -1331,7 +1366,7 @@ impl State<DrmData> {
             Ok(renderer) => renderer,
             Err(err) => {
                 tracing::warn!(?render_node, "failed to create a renderer: {err}");
-                self.reschedule(node, crtc, frame_target);
+                self.reschedule(node, crtc);
                 return;
             }
         };
@@ -1344,9 +1379,10 @@ impl State<DrmData> {
             self.pointer.current_location() - output_loc.to_f64(),
             smithay::utils::Scale::from(output.current_scale().fractional_scale()),
         );
-        let Some(elements) = crate::render::output_elements(&output, &self.space, &self.wm, &mut renderer, cursor)
+        let locked = self.protocols.session_lock.locked;
+        let Some(elements) = crate::render::output_elements(&output, &self.space, &self.wm, locked, &mut renderer, cursor)
         else {
-            self.reschedule(node, crtc, frame_target);
+            self.reschedule(node, crtc);
             return;
         };
 
@@ -1413,15 +1449,18 @@ impl State<DrmData> {
                 }
                 // Retry on a timer (a `dirty` flag alone would wait for the
                 // next unrelated event to wake the loop).
-                self.reschedule(node, crtc, frame_target);
+                self.reschedule(node, crtc);
             }
         }
     }
 
-    /// No damage, or a recoverable render error: try again next frame
-    /// rather than waiting for a vblank that will never come (nothing
-    /// was queued, so `frame_finish` has nothing to fire from).
-    fn reschedule(&mut self, node: DrmNode, crtc: crtc::Handle, frame_target: smithay::utils::Time<smithay::utils::Monotonic>) {
+    /// A recoverable render error: try again one refresh interval later
+    /// rather than waiting for a vblank that will never come (nothing was
+    /// queued, so `frame_finish` has nothing to fire from) or for the next
+    /// unrelated event. The timer only marks the surface dirty, so the retry
+    /// goes through `render_dirty` and its pending-frame and power checks;
+    /// one timer per surface at a time.
+    fn reschedule(&mut self, node: DrmNode, crtc: crtc::Handle) {
         // One refresh interval of the output (60 Hz when it does not say).
         let refresh_mhz = self
             .space
@@ -1431,13 +1470,22 @@ impl State<DrmData> {
             .map(|mode| mode.refresh)
             .filter(|&mhz| mhz > 0)
             .unwrap_or(60_000);
+        let Some(surface) = self.backend_data.backends.get_mut(&node).and_then(|d| d.surfaces.get_mut(&crtc)) else {
+            return;
+        };
+        if surface.retry_armed {
+            return;
+        }
         let frame_duration = Duration::from_secs_f64(1000.0 / f64::from(refresh_mhz));
-        let next_frame_target = frame_target + frame_duration;
-        if let Err(err) = self.handle.insert_source(Timer::from_duration(frame_duration), move |_, _, data| {
-            data.render_surface(node, crtc, next_frame_target);
+        match self.handle.insert_source(Timer::from_duration(frame_duration), move |_, _, data| {
+            if let Some(surface) = data.backend_data.backends.get_mut(&node).and_then(|d| d.surfaces.get_mut(&crtc)) {
+                surface.retry_armed = false;
+                surface.dirty = true;
+            }
             TimeoutAction::Drop
         }) {
-            tracing::warn!(?crtc, "failed to schedule the next frame: {err}");
+            Ok(_) => surface.retry_armed = true,
+            Err(err) => tracing::warn!(?crtc, "failed to schedule the next frame: {err}"),
         }
     }
 }
@@ -1782,6 +1830,11 @@ pub fn run() {
                     surface.dirty = true;
                     surface.regamma = surface.gamma.is_some();
                 }
+            }
+            // Connectors plugged or unplugged while paused were not scanned.
+            let nodes: Vec<DrmNode> = state.backend_data.backends.keys().copied().collect();
+            for node in nodes {
+                state.device_changed(node);
             }
         }
     }) {

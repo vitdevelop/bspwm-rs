@@ -10,12 +10,16 @@
 //! primary state is resolved here; the rest return
 //! [`super::ResolveError::Unsupported`] (`docs/bsp-ipc.md`, IPC scope).
 //! Search descriptors (`any`, `first_ancestor`, `biggest`, `smallest`, a
-//! direction, `next`/`prev`) apply modifiers *while* searching, as bspwm's
-//! own `find_*` functions do (each candidate is tested with
-//! `node_matches()` before it can win); a single-candidate descriptor
+//! direction, `next`/`prev`, a desktop name) apply modifiers *while*
+//! searching, as bspwm's own `find_*` functions do (each candidate is tested
+//! with `*_matches()` before it can win); a single-candidate descriptor
 //! (`focused`, a literal id, a path) instead has modifiers applied once, as
 //! a final accept/reject check, in [`resolve_node`]/[`resolve_desktop`]/
 //! [`resolve_monitor`].
+//!
+//! A [`NodeId`] names a node only within its own desktop's tree, so a
+//! reference node is compared with (or looked up in) a candidate's tree only
+//! when both are on the same desktop; bspwm compares node pointers.
 
 use super::{
     DesktopDescriptor, DesktopModifiers, DesktopSelector, Jump, MonitorDescriptor,
@@ -27,7 +31,8 @@ use crate::value::CycleDir;
 use bsp_core::geometry::Rect;
 use bsp_core::history::Dir;
 use bsp_core::id::{DesktopId, NodeId};
-use bsp_core::tree::{Direction, Tree};
+use bsp_core::node::{ClientState, Layer};
+use bsp_core::tree::{Direction, SplitType, Tree};
 use bsp_core::wm::Wm;
 
 /// A resolved location: which monitor and desktop (by index into
@@ -282,8 +287,8 @@ fn history_monitor(
 }
 
 /// bspwm: `src/tree.c` `find_any_node()`: monitor list order, desktop list
-/// order, pre-order tree traversal; the first node matching `modifiers`
-/// wins.
+/// order, pre-order traversal of every node, internal ones included
+/// (`find_any_node_in()`); the first node matching `modifiers` wins.
 fn find_any_node(
     ctx: Ctx,
     reference: Coordinates,
@@ -304,8 +309,8 @@ fn first_preorder_match(
     modifiers: &NodeModifiers,
 ) -> Option<Coordinates> {
     let tree = ctx.tree(loc);
-    let mut f = tree.first_extrema(tree.root);
-    while let Some(n) = f {
+    let mut pending: Vec<NodeId> = tree.root.into_iter().collect();
+    while let Some(n) = pending.pop() {
         let candidate = Coordinates {
             node: Some(n),
             ..loc
@@ -313,7 +318,9 @@ fn first_preorder_match(
         if node_matches(ctx, candidate, reference, modifiers) {
             return Some(candidate);
         }
-        f = tree.next_leaf(Some(n), tree.root);
+        let node = tree.node(n);
+        pending.extend(node.second_child());
+        pending.extend(node.first_child());
     }
     None
 }
@@ -622,11 +629,13 @@ fn find_nearest_neighbor(
                 desktop: di,
                 node: Some(n),
             };
-            let is_ref = mi == reference.monitor && di == reference.desktop && n == ref_node;
-            let skip = is_ref
+            // `ref_node` is an id in the reference's tree only.
+            let in_ref = mi == reference.monitor
+                && di == reference.desktop
+                && d.tree.is_descendant(Some(n), Some(ref_node));
+            let skip = in_ref
                 || node.client.is_none()
                 || node.hidden
-                || d.tree.is_descendant(Some(n), Some(ref_node))
                 || !node_matches(ctx, candidate, reference, modifiers);
             if !skip {
                 let r = d.tree.get_rectangle(n, d.window_gap, d.layout, ctx.wm.settings.gapless_monocle);
@@ -687,18 +696,24 @@ pub(crate) fn node_matches(
             return false;
         }
     }
-    if let Some((state, want)) = m.state {
-        if node.client.as_ref().is_some_and(|c| c.state == state) != want {
+    let states = [
+        (m.tiled, ClientState::Tiled),
+        (m.pseudo_tiled, ClientState::PseudoTiled),
+        (m.floating, ClientState::Floating),
+        (m.fullscreen, ClientState::Fullscreen),
+    ];
+    for (want, state) in states {
+        if want.is_some_and(|want| node.client.as_ref().is_some_and(|c| c.state == state) != want) {
             return false;
         }
     }
-    if let Some((layer, want)) = m.layer {
-        if node.client.as_ref().is_some_and(|c| c.layer == layer) != want {
+    for (want, layer) in [(m.below, Layer::Below), (m.normal, Layer::Normal), (m.above, Layer::Above)] {
+        if want.is_some_and(|want| node.client.as_ref().is_some_and(|c| c.layer == layer) != want) {
             return false;
         }
     }
-    if let Some((split_type, want)) = m.split_type {
-        if (node.split_type == split_type) != want {
+    for (want, split_type) in [(m.horizontal, SplitType::Horizontal), (m.vertical, SplitType::Vertical)] {
+        if want.is_some_and(|want| (node.split_type == split_type) != want) {
             return false;
         }
     }
@@ -718,18 +733,18 @@ pub(crate) fn node_matches(
             return false;
         }
     }
+    // bspwm `is_descendant()`: a node is its own descendant and ancestor. A
+    // node on another desktop is neither (the reference's id is not one of
+    // this tree's).
+    let same_tree = loc.monitor == reference.monitor && loc.desktop == reference.desktop;
     if let Some(want) = m.descendant_of {
-        let is = reference
-            .node
-            .is_some_and(|r| node_id != r && tree.is_descendant(Some(node_id), Some(r)));
+        let is = same_tree && tree.is_descendant(Some(node_id), reference.node);
         if is != want {
             return false;
         }
     }
     if let Some(want) = m.ancestor_of {
-        let is = reference
-            .node
-            .is_some_and(|r| node_id != r && tree.is_descendant(Some(r), Some(node_id)));
+        let is = same_tree && tree.is_descendant(reference.node, Some(node_id));
         if is != want {
             return false;
         }
@@ -779,23 +794,17 @@ fn resolve_desktop_descriptor(
 ) -> Result<Coordinates, ResolveError> {
     match d {
         DesktopDescriptor::Focused => ctx.focused().ok_or(ResolveError::NoMatch),
-        DesktopDescriptor::Cycle(cyc) => {
-            let m = &ctx.wm.monitors[reference.monitor];
-            let len = m.desktops.len();
-            if len == 0 {
-                return Err(ResolveError::NoMatch);
-            }
-            let next = match cyc {
-                CycleDir::Next => (reference.desktop + 1) % len,
-                CycleDir::Prev => (reference.desktop + len - 1) % len,
-            };
-            Ok(Coordinates {
-                desktop: next,
-                node: None,
-                ..reference
-            })
+        DesktopDescriptor::Cycle(cyc) => find_closest_desktop(ctx, reference, *cyc, modifiers),
+        // bspwm: `src/desktop.c` `find_any_desktop()`.
+        DesktopDescriptor::Any => ctx
+            .all_desktops()
+            .find(|&c| desktop_matches(ctx, c, reference, modifiers))
+            .ok_or(ResolveError::NoMatch),
+        DesktopDescriptor::FocusedOn(sel) => {
+            let mi = resolve_monitor(ctx, reference, sel)?.monitor;
+            let desktop = ctx.wm.monitors[mi].focused.ok_or(ResolveError::NoMatch)?;
+            Ok(Coordinates { monitor: mi, desktop, node: None })
         }
-        DesktopDescriptor::Any => ctx.all_desktops().next().ok_or(ResolveError::NoMatch),
         DesktopDescriptor::Nth { monitor, n } => {
             let idx = (*n as usize).checked_sub(1).ok_or(ResolveError::NoMatch)?;
             let Some(sel) = monitor else {
@@ -829,21 +838,81 @@ fn resolve_desktop_descriptor(
                 node: None,
             })
         }
-        DesktopDescriptor::Name(name) => {
-            for (mi, m) in ctx.wm.monitors.iter().enumerate() {
-                if let Some(di) = m.desktops.iter().position(|d| &d.name == name) {
-                    return Ok(Coordinates {
-                        monitor: mi,
-                        desktop: di,
-                        node: None,
-                    });
-                }
-            }
-            Err(ResolveError::BadDescriptor(name.clone()))
-        }
+        // bspwm: `locate_desktop()`; a name that names nothing is
+        // `SELECTOR_INVALID` here, not a bad descriptor.
+        DesktopDescriptor::Name(name) => ctx
+            .all_desktops()
+            .find(|c| ctx.wm.monitors[c.monitor].desktops[c.desktop].name == *name)
+            .ok_or(ResolveError::NoMatch),
+        DesktopDescriptor::Lookup(text) => desktop_from_text(ctx, reference, text, modifiers),
         DesktopDescriptor::Last | DesktopDescriptor::Older => history_desktop(ctx, reference, modifiers, Some(Dir::Older)),
         DesktopDescriptor::Newer => history_desktop(ctx, reference, modifiers, Some(Dir::Newer)),
         DesktopDescriptor::Newest => history_desktop(ctx, reference, modifiers, None),
+    }
+}
+
+/// `next`/`prev`: the following (preceding) desktop matching `modifiers`,
+/// continuing onto the next (previous) monitor and wrapping around, short of
+/// the reference itself.
+///
+/// bspwm: `src/desktop.c` `find_closest_desktop()`.
+fn find_closest_desktop(
+    ctx: Ctx,
+    reference: Coordinates,
+    dir: CycleDir,
+    modifiers: &DesktopModifiers,
+) -> Result<Coordinates, ResolveError> {
+    let all: Vec<Coordinates> = ctx.all_desktops().collect();
+    let len = all.len();
+    let at = all
+        .iter()
+        .position(|c| c.monitor == reference.monitor && c.desktop == reference.desktop)
+        .ok_or(ResolveError::NoMatch)?;
+    (1..len)
+        .map(|k| match dir {
+            CycleDir::Next => all[(at + k) % len],
+            CycleDir::Prev => all[(at + len - k) % len],
+        })
+        .find(|&c| desktop_matches(ctx, c, reference, modifiers))
+        .ok_or(ResolveError::NoMatch)
+}
+
+/// Bare desktop text: a `^<n>` index across every monitor, else an id, each
+/// falling through when it finds nothing, else the first desktop of that name
+/// matching `modifiers` (`E.local` finds the reference monitor's `E`).
+///
+/// bspwm: `src/query.c` `desktop_from_desc()`'s last cases, with
+/// `desktop_from_index()`, `desktop_from_id()` and `desktop_from_name()`: a
+/// name that some desktop has but none matching is `SELECTOR_INVALID`, one no
+/// desktop has `SELECTOR_BAD_DESCRIPTOR`.
+fn desktop_from_text(
+    ctx: Ctx,
+    reference: Coordinates,
+    text: &str,
+    modifiers: &DesktopModifiers,
+) -> Result<Coordinates, ResolveError> {
+    let by_index = crate::value::parse_index(text)
+        .and_then(|n| ctx.all_desktops().nth(usize::from(n).checked_sub(1)?));
+    let by_id = || {
+        let (monitor, desktop) = ctx.locate_desktop(DesktopId(crate::value::parse_id(text)?))?;
+        Some(Coordinates { monitor, desktop, node: None })
+    };
+    if let Some(c) = by_index.or_else(by_id) {
+        return Ok(c);
+    }
+    let mut hits = 0;
+    for c in ctx.all_desktops() {
+        if ctx.wm.monitors[c.monitor].desktops[c.desktop].name == text {
+            hits += 1;
+            if desktop_matches(ctx, c, reference, modifiers) {
+                return Ok(c);
+            }
+        }
+    }
+    if hits > 0 {
+        Err(ResolveError::NoMatch)
+    } else {
+        Err(ResolveError::BadDescriptor(text.to_string()))
     }
 }
 
@@ -944,25 +1013,26 @@ fn resolve_monitor_descriptor(
             let mi = ctx.wm.focused_monitor.ok_or(ResolveError::NoMatch)?;
             Ok(at_focused_desktop(ctx, mi))
         }
+        // bspwm: `src/monitor.c` `closest_monitor()`: the following
+        // (preceding) monitor matching `modifiers`, wrapping around, short of
+        // the reference itself.
         MonitorDescriptor::Cycle(cyc) => {
             let len = ctx.wm.monitors.len();
-            if len == 0 {
-                return Err(ResolveError::NoMatch);
-            }
-            let next = match cyc {
-                CycleDir::Next => (reference.monitor + 1) % len,
-                CycleDir::Prev => (reference.monitor + len - 1) % len,
-            };
-            Ok(at_focused_desktop(ctx, next))
+            (1..len)
+                .map(|k| match cyc {
+                    CycleDir::Next => (reference.monitor + k) % len,
+                    CycleDir::Prev => (reference.monitor + len - k) % len,
+                })
+                .map(|mi| at_focused_desktop(ctx, mi))
+                .find(|&c| monitor_matches(ctx, c, modifiers))
+                .ok_or(ResolveError::NoMatch)
         }
-        MonitorDescriptor::Any => {
-            if ctx.wm.monitors.is_empty() {
-                Err(ResolveError::NoMatch)
-            } else {
-                Ok(at_focused_desktop(ctx, 0))
-            }
-        }
-        MonitorDescriptor::Dir(dir) => find_monitor_in_direction(ctx, reference, *dir),
+        // bspwm: `src/monitor.c` `find_any_monitor()`.
+        MonitorDescriptor::Any => (0..ctx.wm.monitors.len())
+            .map(|mi| at_focused_desktop(ctx, mi))
+            .find(|&c| monitor_matches(ctx, c, modifiers))
+            .ok_or(ResolveError::NoMatch),
+        MonitorDescriptor::Dir(dir) => find_monitor_in_direction(ctx, reference, *dir, modifiers),
         MonitorDescriptor::Nth(n) => {
             let idx = (*n as usize).checked_sub(1).ok_or(ResolveError::NoMatch)?;
             if idx < ctx.wm.monitors.len() {
@@ -975,13 +1045,23 @@ fn resolve_monitor_descriptor(
             let idx = ctx.wm.monitor_index(*id).ok_or(ResolveError::NoMatch)?;
             Ok(at_focused_desktop(ctx, idx))
         }
+        // bspwm: `locate_monitor()`; a name that names nothing is
+        // `SELECTOR_INVALID` here, not a bad descriptor.
         MonitorDescriptor::Name(name) => {
-            let idx = ctx
-                .wm
-                .monitors
-                .iter()
-                .position(|m| &m.name == name)
-                .ok_or_else(|| ResolveError::BadDescriptor(name.clone()))?;
+            let idx = ctx.wm.monitors.iter().position(|m| m.name == *name).ok_or(ResolveError::NoMatch)?;
+            Ok(at_focused_desktop(ctx, idx))
+        }
+        // bspwm: `monitor_from_desc()`'s last cases: `monitor_from_index()`,
+        // else `monitor_from_id()`, each falling through when it finds
+        // nothing, else `locate_monitor()`, the first monitor of that name.
+        MonitorDescriptor::Lookup(text) => {
+            let monitors = &ctx.wm.monitors;
+            let idx = crate::value::parse_index(text)
+                .and_then(|n| usize::from(n).checked_sub(1))
+                .filter(|&i| i < monitors.len())
+                .or_else(|| ctx.wm.monitor_index(bsp_core::id::MonitorId(crate::value::parse_id(text)?)))
+                .or_else(|| monitors.iter().position(|m| m.name == *text))
+                .ok_or_else(|| ResolveError::BadDescriptor(text.clone()))?;
             Ok(at_focused_desktop(ctx, idx))
         }
         MonitorDescriptor::Last | MonitorDescriptor::Older => history_monitor(ctx, reference, modifiers, Some(Dir::Older)),
@@ -1004,15 +1084,18 @@ fn resolve_monitor_descriptor(
     }
 }
 
+/// bspwm: `src/monitor.c` `nearest_monitor()`: the nearest monitor on the
+/// `dir` side that matches `modifiers`.
 fn find_monitor_in_direction(
     ctx: Ctx,
     reference: Coordinates,
     dir: Direction,
+    modifiers: &MonitorModifiers,
 ) -> Result<Coordinates, ResolveError> {
     let ref_rect = ctx.wm.monitors[reference.monitor].rectangle;
     let mut best: Option<(usize, i64)> = None;
     for (mi, m) in ctx.wm.monitors.iter().enumerate() {
-        if mi == reference.monitor {
+        if mi == reference.monitor || !monitor_matches(ctx, at_focused_desktop(ctx, mi), modifiers) {
             continue;
         }
         if on_dir_side(ref_rect, m.rectangle, dir, ctx.wm.settings.directional_focus_tightness) {
@@ -1206,13 +1289,199 @@ mod tests {
     }
 
     #[test]
-    fn resolves_desktop_cycle_wraps_around() {
+    fn resolves_desktop_cycle_onto_the_next_monitor() {
         let (wm, registry, _, _) = fixture();
         let ctx = Ctx::new(&wm, &registry);
-        // Monitor 0 has a single desktop, so `next` wraps to itself.
+        // Monitor 0 has a single desktop, so `next` goes on to monitor 1's
+        // (bspwm `find_closest_desktop()`), and from there wraps back.
         let reference = at_focused_desktop(ctx, 0);
         let sel = DesktopSelector::parse("next").unwrap();
         let got = resolve_desktop(ctx, reference, &sel).unwrap();
+        assert_eq!((got.monitor, got.desktop), (1, 0));
+        let got = resolve_desktop(ctx, got, &sel).unwrap();
         assert_eq!((got.monitor, got.desktop), (0, 0));
+    }
+
+    /// Monitors side by side, 800x600 each, from `spec`: per monitor its name
+    /// and its desktops, each a name and how many tiled windows it holds (the
+    /// last one focused). Ids are far from small numbers, as real ones are.
+    /// Monitor 0 and every monitor's first desktop are focused.
+    fn build(spec: &[(&str, &[(&str, usize)])]) -> Wm {
+        let settings = Settings::default();
+        let mut wm = Wm::new(settings.clone());
+        let mut window = 0;
+        for (mi, (name, desktops)) in spec.iter().enumerate() {
+            let rect = Rect::new(800 * mi as i32, 0, 800, 600);
+            let mut m = Monitor::new(CoreMonitorId(0x200 + mi as u32), Some(name), rect, &settings);
+            for (di, (desktop, windows)) in desktops.iter().enumerate() {
+                let id = DesktopId(0x400 + 0x10 * mi as u32 + di as u32);
+                m.add_desktop(bsp_core::desktop::Desktop::new(id, Some(desktop), &settings));
+                for _ in 0..*windows {
+                    window += 1;
+                    m.arrange(di, &settings);
+                    let tree = &mut m.desktops[di].tree;
+                    let n = tree.new_client_node(&settings, Client::new(WindowId(window), 1));
+                    let anchor = tree.focus;
+                    tree.insert_node(&settings, n, anchor);
+                    tree.focus = Some(n);
+                }
+                m.arrange(di, &settings);
+            }
+            wm.add_monitor(m);
+        }
+        wm.focus_monitor(0);
+        wm
+    }
+
+    fn at(c: Coordinates) -> (usize, usize) {
+        (c.monitor, c.desktop)
+    }
+
+    #[test]
+    fn direction_reaches_a_window_on_another_monitor_with_the_same_arena_id() {
+        // Both windows are `NodeId(0)` of their own tree.
+        let wm = build(&[("eDP-1", &[("I", 1)]), ("HDMI-A-1", &[("II", 1)])]);
+        let registry = NodeRegistry::new();
+        let ctx = Ctx::new(&wm, &registry);
+        let sel = NodeSelector::parse("east").unwrap();
+        let got = resolve_node(ctx, ctx.focused().unwrap(), &sel).unwrap();
+        assert_eq!((at(got), got.node), ((1, 0), wm.monitors[1].desktops[0].tree.root));
+    }
+
+    #[test]
+    fn ancestor_and_descendant_of_stay_within_the_reference_desktop() {
+        let wm = build(&[("eDP-1", &[("A", 2), ("B", 1)])]);
+        let registry = NodeRegistry::new();
+        let ctx = Ctx::new(&wm, &registry);
+        let root = wm.monitors[0].desktops[0].tree.root;
+        // The root's id is past the end of desktop B's arena.
+        let sel = NodeSelector::parse("@/#any.ancestor_of").unwrap();
+        let got = resolve_node(ctx, ctx.focused().unwrap(), &sel).unwrap();
+        assert_eq!((at(got), got.node), ((0, 0), root));
+        let sel = NodeSelector::parse("@/#any.ancestor_of.!local").unwrap();
+        assert_eq!(resolve_node(ctx, ctx.focused().unwrap(), &sel), Err(ResolveError::NoMatch));
+
+        // Desktop B's first leaf has, in B's tree, the parent whose id A's root has.
+        let wm = build(&[("eDP-1", &[("A", 2), ("B", 2)])]);
+        let ctx = Ctx::new(&wm, &registry);
+        let sel = NodeSelector::parse("@/#any.descendant_of.!local").unwrap();
+        assert_eq!(resolve_node(ctx, ctx.focused().unwrap(), &sel), Err(ResolveError::NoMatch));
+
+        // bspwm `is_descendant()`: the reference is its own descendant.
+        let focused = ctx.focused().unwrap();
+        let sel = NodeSelector::parse("any.descendant_of").unwrap();
+        assert_eq!(resolve_node(ctx, focused, &sel), Ok(focused));
+    }
+
+    #[test]
+    fn any_walks_internal_nodes_too() {
+        let (wm, registry, left_id, _) = fixture();
+        let ctx = Ctx::new(&wm, &registry);
+        let tree = &wm.monitors[0].desktops[0].tree;
+        let got = resolve_node(ctx, ctx.focused().unwrap(), &NodeSelector::parse("any").unwrap()).unwrap();
+        assert_eq!(got.node, tree.root);
+        let got = resolve_node(ctx, ctx.focused().unwrap(), &NodeSelector::parse("any.leaf").unwrap()).unwrap();
+        assert_eq!(registry.id_of(wm.monitors[0].desktops[0].id, got.node.unwrap()), Some(left_id));
+    }
+
+    #[test]
+    fn every_excluded_state_is_tested() {
+        let (mut wm, registry, _, right_id) = fixture();
+        let left = wm.monitors[0].desktops[0].tree.focus.unwrap();
+        let tree = &mut wm.monitors[0].desktops[0].tree;
+        tree.node_mut(left).client.as_mut().unwrap().state = bsp_core::node::ClientState::Fullscreen;
+        let ctx = Ctx::new(&wm, &registry);
+        let sel = NodeSelector::parse("any.window.!floating.!fullscreen").unwrap();
+        let got = resolve_node(ctx, ctx.focused().unwrap(), &sel).unwrap();
+        assert_eq!(registry.id_of(wm.monitors[0].desktops[0].id, got.node.unwrap()), Some(right_id));
+    }
+
+    #[test]
+    fn desktop_cycle_and_any_test_every_candidate() {
+        let mut wm = build(&[("eDP-1", &[("I", 1), ("E", 0), ("F", 0), ("3", 0)])]);
+        wm.monitors[0].focused = Some(1);
+        let registry = NodeRegistry::new();
+        let ctx = Ctx::new(&wm, &registry);
+        let on_e = ctx.focused().unwrap();
+        let resolve = |s: &str| resolve_desktop(ctx, on_e, &DesktopSelector::parse(s).unwrap()).map(at);
+        assert_eq!(resolve("next.occupied"), Ok((0, 0)));
+        assert_eq!(resolve("prev.occupied"), Ok((0, 0)));
+        assert_eq!(resolve("next.!occupied"), Ok((0, 2)));
+        assert_eq!(resolve("any.!occupied"), Ok((0, 1)));
+        assert_eq!(resolve("next.urgent"), Err(ResolveError::NoMatch));
+
+        // Past a monitor's last desktop comes the next monitor's first.
+        let wm = build(&[("eDP-1", &[("I", 0), ("II", 0)]), ("HDMI-A-1", &[("III", 0)])]);
+        let ctx = Ctx::new(&wm, &registry);
+        let resolve = |c: Coordinates, s: &str| resolve_desktop(ctx, c, &DesktopSelector::parse(s).unwrap()).map(at);
+        let second = Coordinates { monitor: 0, desktop: 1, node: None };
+        let third = Coordinates { monitor: 1, desktop: 0, node: None };
+        assert_eq!(resolve(second, "next"), Ok((1, 0)));
+        assert_eq!(resolve(third, "next"), Ok((0, 0)));
+        assert_eq!(resolve(third, "prev"), Ok((0, 1)));
+
+        // The reference itself is never its own `next`.
+        let wm = build(&[("eDP-1", &[("I", 0)])]);
+        let ctx = Ctx::new(&wm, &registry);
+        let sel = DesktopSelector::parse("next").unwrap();
+        assert_eq!(resolve_desktop(ctx, ctx.focused().unwrap(), &sel), Err(ResolveError::NoMatch));
+    }
+
+    #[test]
+    fn monitor_cycle_any_and_direction_test_every_candidate() {
+        let wm = build(&[("A", &[("a", 1)]), ("B", &[("b", 0)]), ("C", &[("c", 1)])]);
+        let registry = NodeRegistry::new();
+        let ctx = Ctx::new(&wm, &registry);
+        let reference = at_focused_desktop(ctx, 0);
+        let resolve = |s: &str| resolve_monitor(ctx, reference, &MonitorSelector::parse(s).unwrap()).map(|c| c.monitor);
+        assert_eq!(resolve("next.occupied"), Ok(2));
+        assert_eq!(resolve("prev.!occupied"), Ok(1));
+        assert_eq!(resolve("any.!focused"), Ok(1));
+        assert_eq!(resolve("east.occupied"), Ok(2));
+        assert_eq!(resolve("west"), Err(ResolveError::NoMatch));
+
+        let wm = build(&[("A", &[("a", 0)])]);
+        let ctx = Ctx::new(&wm, &registry);
+        let sel = MonitorSelector::parse("next").unwrap();
+        assert_eq!(resolve_monitor(ctx, at_focused_desktop(ctx, 0), &sel), Err(ResolveError::NoMatch));
+    }
+
+    #[test]
+    fn numeric_names_index_and_id_resolve_in_bspwm_order() {
+        let wm = build(&[("eDP-1", &[("1", 0), ("2", 0), ("3", 0), ("4", 0), ("5", 0)]), ("2", &[("x", 0)])]);
+        let registry = NodeRegistry::new();
+        let ctx = Ctx::new(&wm, &registry);
+        let reference = ctx.focused().unwrap();
+        let desktop = |s: &str| resolve_desktop(ctx, reference, &DesktopSelector::parse(s).unwrap()).map(at);
+        assert_eq!(desktop("3"), Ok((0, 2)));
+        assert_eq!(desktop("^2"), Ok((0, 1)));
+        assert_eq!(desktop("^6"), Ok((1, 0)));
+        assert_eq!(desktop(&format!("{}", 0x402)), Ok((0, 2)));
+        assert_eq!(desktop("0x00000403"), Ok((0, 3)));
+        assert_eq!(desktop("^7"), Err(ResolveError::BadDescriptor("^7".to_string())));
+        assert_eq!(desktop("3.occupied"), Err(ResolveError::NoMatch));
+        assert_eq!(desktop("nope"), Err(ResolveError::BadDescriptor("nope".to_string())));
+        assert_eq!(desktop("%3"), Ok((0, 2)));
+        assert_eq!(desktop("2:focused"), Ok((1, 0)));
+        assert_eq!(desktop("2:^1"), Ok((1, 0)));
+
+        let monitor = |s: &str| resolve_monitor(ctx, reference, &MonitorSelector::parse(s).unwrap()).map(|c| c.monitor);
+        assert_eq!(monitor("2"), Ok(1));
+        assert_eq!(monitor("^1"), Ok(0));
+        assert_eq!(monitor(&format!("{}", 0x201)), Ok(1));
+        assert_eq!(monitor("^3"), Err(ResolveError::BadDescriptor("^3".to_string())));
+        assert_eq!(monitor("%nope"), Err(ResolveError::NoMatch));
+    }
+
+    #[test]
+    fn desktop_name_finds_the_first_matching_its_modifiers() {
+        let wm = build(&[("eDP-1", &[("E", 0)]), ("HDMI-A-1", &[("E", 0)])]);
+        let registry = NodeRegistry::new();
+        let ctx = Ctx::new(&wm, &registry);
+        let second = at_focused_desktop(ctx, 1);
+        let sel = DesktopSelector::parse("E.local").unwrap();
+        assert_eq!(resolve_desktop(ctx, second, &sel).map(at), Ok((1, 0)));
+        let sel = DesktopSelector::parse("E.focused").unwrap();
+        assert_eq!(resolve_desktop(ctx, second, &sel).map(at), Ok((0, 0)));
     }
 }

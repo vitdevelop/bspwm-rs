@@ -109,7 +109,7 @@ fn presel_elements(wm: &Wm, monitor: usize, output_origin: Point<i32, Logical>, 
                 let Some(presel) = node.presel else { continue };
                 let gap = if wm.settings.gapless_monocle && d.layout == bsp_core::tree::Layout::Monocle { 0 } else { d.window_gap };
                 let bsp_core::geometry::Rect { x, y, width: w, height: h } = bsp_core::tree::presel_rect(node.rect, presel, gap);
-                let geo: Rectangle<i32, Physical> = Rectangle::new(Point::from((x - output_origin.x, y - output_origin.y)), Size::from((w.max(0), h.max(0))))
+                let geo: Rectangle<i32, Physical> = Rectangle::new(Point::from((x.saturating_sub(output_origin.x), y.saturating_sub(output_origin.y))), Size::from((w.max(0), h.max(0))))
                     .to_f64()
                     .to_physical(scale)
                     .to_i32_round();
@@ -189,7 +189,7 @@ fn border_elements(wm: &Wm, monitor: usize, output_origin: Point<i32, Logical>, 
                             active
                         };
                         let to_physical = |x: i32, y: i32, w: i32, h: i32| -> Rectangle<i32, Physical> {
-                            Rectangle::new(Point::from((x - output_origin.x, y - output_origin.y)), Size::from((w.max(0), h.max(0))))
+                            Rectangle::new(Point::from((x.saturating_sub(output_origin.x), y.saturating_sub(output_origin.y))), Size::from((w.max(0), h.max(0))))
                                 .to_f64()
                                 .to_physical(scale)
                                 .to_i32_round()
@@ -198,13 +198,17 @@ fn border_elements(wm: &Wm, monitor: usize, output_origin: Point<i32, Logical>, 
                         // width (including the corners); left and right
                         // fill in only the remaining height between them.
                         let w = client.window;
+                        // Saturating: `bspc` takes any `int` for gaps, padding and
+                        // floating moves, so a rectangle can sit at the `i32` limits.
+                        let (left, top) = (r.x.saturating_sub(bw), r.y.saturating_sub(bw));
+                        let full_width = r.width.saturating_add(bw.saturating_mul(2));
                         elements.insert(
                             w,
                             vec![
-                                strip(&mut cache, w, 0, to_physical(r.x - bw, r.y - bw, r.width + 2 * bw, bw), color),
-                                strip(&mut cache, w, 1, to_physical(r.x - bw, r.y + r.height, r.width + 2 * bw, bw), color),
-                                strip(&mut cache, w, 2, to_physical(r.x - bw, r.y, bw, r.height), color),
-                                strip(&mut cache, w, 3, to_physical(r.x + r.width, r.y, bw, r.height), color),
+                                strip(&mut cache, w, 0, to_physical(left, top, full_width, bw), color),
+                                strip(&mut cache, w, 1, to_physical(left, r.y.saturating_add(r.height), full_width, bw), color),
+                                strip(&mut cache, w, 2, to_physical(left, r.y, bw, r.height), color),
+                                strip(&mut cache, w, 3, to_physical(r.x.saturating_add(r.width), r.y, bw, r.height), color),
                             ],
                         );
                     }
@@ -311,10 +315,14 @@ pub(crate) fn has_fullscreen(wm: &Wm, monitor: Option<usize>) -> bool {
 /// has no mode set yet — `space_render_elements` cannot enumerate a
 /// space's elements without one; a caller mid-way through output setup
 /// (mode not applied yet) just skips this frame instead of panicking.
+///
+/// `locked`: the session is locked (`SessionLock::locked`), so only the
+/// lock surface is drawn, whatever output this is.
 pub fn output_elements<R>(
     output: &Output,
     space: &Space<Window>,
     wm: &Wm,
+    locked: bool,
     renderer: &mut R,
     cursor: Vec<crate::cursor::CursorElement<R>>,
 ) -> Option<Vec<OutputRenderElements<R, <Window as AsRenderElements<R>>::RenderElement>>>
@@ -324,7 +332,7 @@ where
 {
     let scale = Scale::from(output.current_scale().fractional_scale());
     // A locked session shows the lock surface (or black) and nothing else.
-    if crate::session_lock::is_locked(output) {
+    if locked {
         let mut elements: Vec<OutputRenderElements<R, _>> =
             cursor.into_iter().map(OutputRenderElements::Cursor).collect();
         if let Some(surface) = crate::session_lock::lock_surface(output) {
@@ -433,16 +441,18 @@ where
 /// shared, so a `real`-only build would otherwise warn on this function
 /// specifically as unreachable dead code).
 #[cfg_attr(not(feature = "nested"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 pub fn render_frame<'d>(
     output: &Output,
     space: &Space<Window>,
     wm: &Wm,
+    locked: bool,
     renderer: &mut GlesRenderer,
     framebuffer: &mut <GlesRenderer as RendererSuper>::Framebuffer<'_>,
     damage_tracker: &'d mut OutputDamageTracker,
     age: usize,
 ) -> Result<RenderOutputResult<'d>, DamageTrackerError<<GlesRenderer as RendererSuper>::Error>> {
-    let elements = output_elements(output, space, wm, renderer, Vec::new()).unwrap_or_default();
+    let elements = output_elements(output, space, wm, locked, renderer, Vec::new()).unwrap_or_default();
     damage_tracker.render_output(renderer, framebuffer, age, &elements, CLEAR_COLOR)
 }
 

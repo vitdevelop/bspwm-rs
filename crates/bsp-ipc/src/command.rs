@@ -746,16 +746,18 @@ pub enum MonitorAction {
     Rename(String),
 }
 
+/// `WxH+X+Y`, each part in the range of bspwm's `xcb_rectangle_t` field.
+///
+/// bspwm: `src/parse.c` `parse_rectangle()` (`%hux%hu+%hi+%hi`).
 fn parse_rectangle(s: &str) -> Option<bsp_core::geometry::Rect> {
-    // WxH+X+Y
     let (wh, xy) = s.split_once('+')?;
     let (w, h) = wh.split_once('x')?;
     let (x, rest_y) = xy.split_once('+')?;
-    let w: i32 = w.parse().ok()?;
-    let h: i32 = h.parse().ok()?;
-    let x: i32 = x.parse().ok()?;
-    let y: i32 = rest_y.parse().ok()?;
-    Some(bsp_core::geometry::Rect::new(x, y, w, h))
+    let w: u16 = w.parse().ok()?;
+    let h: u16 = h.parse().ok()?;
+    let x: i16 = x.parse().ok()?;
+    let y: i16 = rest_y.parse().ok()?;
+    Some(bsp_core::geometry::Rect::new(x.into(), y.into(), w.into(), h.into()))
 }
 
 /// Parses `monitor [MONITOR_SEL] COMMANDS`.
@@ -927,13 +929,15 @@ fn parse_output_mode(s: &str) -> Option<OutputMode> {
     let width: i32 = w.parse().ok()?;
     let height: i32 = h.parse().ok()?;
     let hz: f64 = hz.parse().ok()?;
-    if width <= 0 || height <= 0 || hz <= 0.0 {
+    let refresh_mhz = (hz * 1000.0).round();
+    // `nan` and `inf` parse too; a rate that rounds to 0 mHz is none.
+    if width <= 0 || height <= 0 || !(1.0..=i32::MAX as f64).contains(&refresh_mhz) {
         return None;
     }
     Some(OutputMode {
         width,
         height,
-        refresh_mhz: (hz * 1000.0).round() as i32,
+        refresh_mhz: refresh_mhz as i32,
     })
 }
 
@@ -968,7 +972,7 @@ pub fn parse_output(args: &[String]) -> Result<Command, ParseError> {
                 let scale: f64 = raw
                     .parse()
                     .ok()
-                    .filter(|s| *s > 0.0)
+                    .filter(|s: &f64| s.is_finite() && *s > 0.0)
                     .ok_or_else(|| ParseError::invalid_argument("output", flag, &raw))?;
                 OutputAction::SetScale(scale)
             }
@@ -1057,10 +1061,14 @@ pub fn parse_input(args: &[String]) -> Result<Command, ParseError> {
                 }
                 let rate: i32 = args[i]
                     .parse()
-                    .map_err(|_| ParseError::invalid_argument("input", flag, &args[i]))?;
+                    .ok()
+                    .filter(|r| *r >= 0)
+                    .ok_or_else(|| ParseError::invalid_argument("input", flag, &args[i]))?;
                 let delay: i32 = args[i + 1]
                     .parse()
-                    .map_err(|_| ParseError::invalid_argument("input", flag, &args[i + 1]))?;
+                    .ok()
+                    .filter(|d| *d >= 0)
+                    .ok_or_else(|| ParseError::invalid_argument("input", flag, &args[i + 1]))?;
                 i += 2;
                 InputAction::SetRepeat { rate, delay }
             }
@@ -1068,7 +1076,9 @@ pub fn parse_input(args: &[String]) -> Result<Command, ParseError> {
                 let raw = take_str(args, &mut i, "input", flag)?;
                 let factor: f64 = raw
                     .parse()
-                    .map_err(|_| ParseError::invalid_argument("input", flag, &raw))?;
+                    .ok()
+                    .filter(|f: &f64| f.is_finite())
+                    .ok_or_else(|| ParseError::invalid_argument("input", flag, &raw))?;
                 InputAction::SetAccel(factor)
             }
             other => return Err(ParseError::unknown_command("input", other)),
@@ -1378,8 +1388,10 @@ pub fn parse_rule(args: &[String]) -> Result<Command, ParseError> {
                         i += 1;
                         continue;
                     }
+                    // bspwm keeps the effect as given and, applying it, skips a
+                    // key or value it does not know (`parse_key_value()`).
                     for tok in args[i].split_whitespace() {
-                        apply_rule_effect_token(tok, &mut consequence, &mut target)?;
+                        let _ = apply_rule_effect_token(tok, &mut consequence, &mut target);
                         effect_tokens.push(tok.to_string());
                     }
                     i += 1;
@@ -1497,9 +1509,11 @@ fn apply_rule_effect_token(
             consequence.node_desc = Some(value.to_string());
         }
         "rectangle" => {
-            let rect = parse_rectangle(value).ok_or_else(bad)?;
-            target.rectangle = Some(rect);
-            consequence.rect = Some(rect);
+            // bspwm: a bad rectangle drops one given before.
+            let rect = parse_rectangle(value);
+            target.rectangle = rect;
+            consequence.rect = rect;
+            rect.ok_or_else(bad)?;
         }
         "state" => consequence.state = Some(parse_client_state(value).ok_or_else(bad)?),
         "layer" => consequence.layer = Some(parse_layer(value).ok_or_else(bad)?),
@@ -1513,18 +1527,20 @@ fn apply_rule_effect_token(
             })
         }
         "split_ratio" => {
-            consequence.split_ratio = Some(value.parse().map_err(|_| bad())?);
+            // bspwm: `parse_key_value()` takes only `0 < r < 1`.
+            let r: f64 = value.parse().map_err(|_| bad())?;
+            if !(r > 0.0 && r < 1.0) {
+                return Err(bad());
+            }
+            consequence.split_ratio = Some(r);
         }
         "honor_size_hints" => {
-            target.honor_size_hints = Some(match value {
-                "tiled" => HonorSizeHints::Tiled,
-                "floating" => HonorSizeHints::Floating,
-                _ => match parse_bool(value) {
-                    Some(true) => HonorSizeHints::Yes,
-                    Some(false) => HonorSizeHints::No,
-                    None => return Err(bad()),
-                },
-            });
+            // bspwm: a bad mode resets it to the default.
+            target.honor_size_hints = match value {
+                "tiled" => Some(HonorSizeHints::Tiled),
+                "floating" => Some(HonorSizeHints::Floating),
+                _ => parse_bool(value).map(|b| if b { HonorSizeHints::Yes } else { HonorSizeHints::No }),
+            };
             consequence.honor_size_hints = target.honor_size_hints.map(|h| match h {
                 HonorSizeHints::Yes => bsp_core::settings::HonorSizeHints::Yes,
                 HonorSizeHints::No => bsp_core::settings::HonorSizeHints::No,
@@ -2115,6 +2131,26 @@ mod tests {
     }
 
     #[test]
+    fn output_and_input_numbers_must_be_finite_and_in_range() {
+        for line in [
+            "output -c 1920x1080@nan",
+            "output -c 1920x1080@inf",
+            "output -c 1920x1080@0.0001",
+            "output X -m 1920x1080@1e300",
+            "output X -s inf",
+            "output X -s nan",
+            "input keyboard -r -5 -5",
+            "input keyboard -r 25 -1",
+            "input pointer -a nan",
+            "input pointer -a inf",
+        ] {
+            assert!(parse(&args(line)).is_err(), "{line}");
+        }
+        assert!(parse(&args("input keyboard -r 0 0")).is_ok());
+        assert!(parse(&args("output -c 1920x1080@0.001")).is_ok());
+    }
+
+    #[test]
     fn output_invalid_mode_is_rejected() {
         assert!(parse(&args("output eDP-1 -m garbage")).is_err());
     }
@@ -2233,6 +2269,52 @@ mod tests {
                 other => panic!("expected Add, got {other:?}"),
             },
             other => panic!("expected Rule, got {other:?}"),
+        }
+    }
+
+    /// The consequence and stored effect of a one-rule `rule -a` line.
+    fn added_rule(line: &str) -> (RuleConsequence, String) {
+        match parse(&args(line)).unwrap() {
+            Command::Rule(actions) => match actions.into_iter().next() {
+                Some(RuleAction::Add { consequence, effect_raw, .. }) => (consequence, effect_raw),
+                other => panic!("expected Add, got {other:?}"),
+            },
+            other => panic!("expected Rule, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rule_split_ratio_is_taken_only_strictly_between_0_and_1() {
+        // bspwm: `src/rule.c` `parse_key_value()`'s `rat > 0 && rat < 1`.
+        for bad in ["1.5", "nan", "inf", "0", "1", "-0.2", "x"] {
+            assert_eq!(added_rule(&format!("rule -a Foo split_ratio={bad}")).0.split_ratio, None, "{bad}");
+            assert_eq!(parse_rule_effects(&format!("split_ratio={bad}")).split_ratio, None, "{bad}");
+        }
+        assert_eq!(added_rule("rule -a Foo split_ratio=0.25").0.split_ratio, Some(0.25));
+        assert_eq!(parse_rule_effects("split_ratio=0.25").split_ratio, Some(0.25));
+    }
+
+    #[test]
+    fn rule_add_keeps_the_effect_and_skips_what_it_does_not_know() {
+        // bspwm: `cmd_rule()` stores the effect string; `parse_key_value()` skips
+        // unknown keys and bad values when the rule is applied.
+        let (csq, effect) = added_rule("rule -a Baz floating=on desktop=^2 state=bogus");
+        assert_eq!(csq.desktop_desc.as_deref(), Some("^2"));
+        assert_eq!(csq.state, None);
+        assert_eq!(effect, "floating=on desktop=^2 state=bogus");
+        // A bad rectangle drops an earlier one, a bad size hint mode resets it.
+        let (csq, _) = added_rule("rule -a Baz rectangle=10x10+0+0 rectangle=-1x10+0+0 honor_size_hints=on honor_size_hints=x");
+        assert_eq!((csq.rect, csq.honor_size_hints), (None, None));
+    }
+
+    #[test]
+    fn rectangles_take_the_ranges_of_bspwms_fields() {
+        // bspwm: `src/parse.c` `parse_rectangle()`'s `%hux%hu+%hi+%hi`.
+        let r = |s: &str| parse_rectangle(s).map(|r| (r.width, r.height, r.x, r.y));
+        assert_eq!(r("1920x1080+0+0"), Some((1920, 1080, 0, 0)));
+        assert_eq!(r("65535x0+-32768+32767"), Some((65535, 0, -32768, 32767)));
+        for bad in ["-5x10+0+0", "10x-5+0+0", "65536x10+0+0", "10x10+32768+0", "10x10+0+-32769", "10x10+0", "10x10-5+0"] {
+            assert_eq!(r(bad), None, "{bad}");
         }
     }
 

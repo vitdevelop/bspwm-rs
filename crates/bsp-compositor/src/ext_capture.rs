@@ -61,6 +61,28 @@ pub struct SessionData {
     frame_live: Mutex<bool>,
     /// The buffer size last announced to the client.
     announced: Mutex<(i32, i32)>,
+    /// `stopped` has been sent.
+    stopped: Mutex<bool>,
+}
+
+impl SessionData {
+    fn new(source: SourceKind, paint_cursors: bool, announced: (i32, i32)) -> Self {
+        SessionData {
+            source,
+            paint_cursors,
+            frame_live: Mutex::new(false),
+            announced: Mutex::new(announced),
+            stopped: Mutex::new(false),
+        }
+    }
+}
+
+/// Sends `stopped` on `session`, once: the session is over for good.
+fn stop(session: &ExtImageCopyCaptureSessionV1, data: &SessionData) {
+    let already = data.stopped.lock().map(|mut s| std::mem::replace(&mut *s, true)).unwrap_or(false);
+    if !already {
+        session.stopped();
+    }
 }
 
 /// User data of a frame.
@@ -86,12 +108,12 @@ struct Resolved {
     size: (i32, i32),
 }
 
-/// Resolves a source to what it names today: `None` once the output or
-/// window is gone.
+/// Resolves a source to what it names today: `None` once the output
+/// (unplugged: no longer in the space) or window is gone.
 fn resolve<Bd: Backend + 'static>(state: &State<Bd>, source: &SourceKind) -> Option<Resolved> {
     match source {
         SourceKind::Output(output) => {
-            let output = output.clone()?;
+            let output = output.clone().filter(|o| state.space.outputs().any(|known| known == o))?;
             let mode = output.current_mode()?;
             Some(Resolved { output, window: None, size: (mode.size.w, mode.size.h) })
         }
@@ -227,22 +249,19 @@ impl<Bd: Backend + 'static> Dispatch<ExtImageCopyCaptureManagerV1, (), State<Bd>
                 };
                 let kind = source.data::<SourceData>().map_or(SourceKind::Output(None), |d| d.0.clone());
                 let resolved = resolve(state, &kind);
-                let session = data_init.init(
-                    session,
-                    SessionData {
-                        source: kind,
-                        paint_cursors,
-                        frame_live: Mutex::new(false),
-                        announced: Mutex::new(resolved.as_ref().map_or((0, 0), |r| r.size)),
-                    },
-                );
+                let announced = resolved.as_ref().map_or((0, 0), |r| r.size);
+                let session = data_init.init(session, SessionData::new(kind, paint_cursors, announced));
                 match resolved {
                     Some(resolved) => {
                         tracing::debug!(w = resolved.size.0, h = resolved.size.1, paint_cursors, "ext-image-copy-capture: session opened");
                         let caps = state.backend_data.capture_dmabuf_caps();
                         send_constraints(&session, resolved.size, caps.as_ref());
                     }
-                    None => session.stopped(),
+                    None => {
+                        if let Some(data) = session.data::<SessionData>() {
+                            stop(&session, data);
+                        }
+                    }
                 }
             }
             Request::CreatePointerCursorSession { session, .. } => {
@@ -268,8 +287,10 @@ impl<Bd: Backend + 'static> Dispatch<ExtImageCopyCaptureCursorSessionV1, (), Sta
     ) {
         if let ext_image_copy_capture_cursor_session_v1::Request::GetCaptureSession { session } = request {
             // A capture session that is over before it starts.
-            let session = data_init.init(session, SessionData { source: SourceKind::Output(None), paint_cursors: false, frame_live: Mutex::new(false), announced: Mutex::new((0, 0)) });
-            session.stopped();
+            let session = data_init.init(session, SessionData::new(SourceKind::Output(None), false, (0, 0)));
+            if let Some(data) = session.data::<SessionData>() {
+                stop(&session, data);
+            }
         }
     }
 }
@@ -309,7 +330,11 @@ impl<Bd: Backend + 'static> Dispatch<ExtImageCopyCaptureFrameV1, FrameData, Stat
         _: &mut DataInit<'_, State<Bd>>,
     ) {
         use ext_image_copy_capture_frame_v1::Request;
+        let captured = || data.captured.lock().map(|c| *c).unwrap_or(false);
         match request {
+            Request::AttachBuffer { .. } | Request::DamageBuffer { .. } if captured() => {
+                frame.post_error(ext_image_copy_capture_frame_v1::Error::AlreadyCaptured, "frame already captured");
+            }
             Request::AttachBuffer { buffer } => {
                 if let Ok(mut slot) = data.buffer.lock() {
                     *slot = Some(buffer);
@@ -355,13 +380,20 @@ pub fn fulfill<Bd: Backend + 'static>(state: &mut State<Bd>) {
         let Some(session) = data.session.data::<SessionData>() else {
             continue;
         };
+        // A locked screen shows no window content: a toplevel frame waits
+        // for the unlock. Nothing re-runs it meanwhile; the unlock redraws
+        // the screen, and the next event-loop turn after it answers it.
+        if state.protocols.session_lock.locked && matches!(session.source, SourceKind::Toplevel(_)) {
+            state.protocols.ext_capture.pending.push(frame);
+            continue;
+        }
         let Some(buffer) = data.buffer.lock().ok().and_then(|b| b.clone()) else {
             frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
             continue;
         };
         let Some(resolved) = resolve(state, &session.source) else {
             // The output or window is gone: the session is over.
-            data.session.stopped();
+            stop(&data.session, session);
             frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
             continue;
         };

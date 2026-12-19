@@ -5,7 +5,8 @@
 //! X11 has `xset dpms force off`; here it is the protocol. The DRM backend
 //! writes the connector's legacy `DPMS` property (`Backend::set_output_power`)
 //! and stops rendering that output while it is off; waking it forces a
-//! repaint. Backends without DPMS (nested) answer `failed`.
+//! repaint. Backends without DPMS (nested) answer `failed`, as does every
+//! object of an output that goes away.
 
 use smithay::output::Output;
 use smithay::reexports::wayland_server::backend::ClientId;
@@ -47,7 +48,9 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrOutputPowerManagerV1, (), State<Bd>> fo
         data_init: &mut DataInit<'_, State<Bd>>,
     ) {
         if let zwlr_output_power_manager_v1::Request::GetOutputPower { id, output } = request {
-            let output = Output::from_resource(&output);
+            // A `wl_output` whose output is gone gets nothing: its CRTC may
+            // drive another output by now.
+            let output = Output::from_resource(&output).filter(|o| state.space.outputs().any(|known| known == o));
             let power = data_init.init(id, PowerData(output.clone()));
             match output.as_ref().and_then(|o| state.backend_data.output_power(o)) {
                 Some(on) => {
@@ -81,6 +84,11 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrOutputPowerV1, PowerData, State<Bd>> fo
                     return;
                 }
             };
+            // Only a live object acts: one answered `failed` (its output gone,
+            // or no DPMS) is inert.
+            if !state.protocols.output_power.objects.iter().any(|(_, o)| o == power) {
+                return;
+            }
             let Some(output) = &data.0 else {
                 power.failed();
                 return;
@@ -107,4 +115,17 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrOutputPowerV1, PowerData, State<Bd>> fo
     fn destroyed(state: &mut State<Bd>, _: ClientId, power: &ZwlrOutputPowerV1, _: &PowerData) {
         state.protocols.output_power.objects.retain(|(_, o)| o != power);
     }
+}
+
+/// `output` is going away: each of its power objects is answered `failed` and
+/// forgotten, so that it no longer acts on the hardware.
+pub fn output_removed<Bd: Backend + 'static>(state: &mut State<Bd>, output: &Output) {
+    let name = output.name();
+    state.protocols.output_power.objects.retain(|(n, power)| {
+        if *n != name {
+            return true;
+        }
+        power.failed();
+        false
+    });
 }

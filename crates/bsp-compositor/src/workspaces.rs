@@ -60,7 +60,7 @@ fn desired<Bd: Backend + 'static>(state: &State<Bd>) -> (Vec<(MonitorId, String)
             workspaces.push(WsInfo {
                 id: desktop.id,
                 monitor: monitor.id,
-                name: desktop.name.clone(),
+                name: crate::protocols::wire_str(&desktop.name).to_owned(),
                 active: monitor.focused == Some(di),
             });
         }
@@ -98,38 +98,7 @@ fn reconcile<Bd: Backend + 'static>(
     let version = entry.manager.version();
     let mut changed = false;
 
-    // Workspaces that are gone (or moved to another monitor: leave, re-enter below).
-    let stale: Vec<DesktopId> = entry
-        .workspaces
-        .iter()
-        .filter(|(id, (old, _))| workspaces.iter().find(|w| w.id == **id).is_none_or(|w| w.monitor != old.monitor))
-        .map(|(id, _)| *id)
-        .collect();
-    for id in stale {
-        if let Some((old, ws)) = entry.workspaces.remove(&id) {
-            if let Some(group) = entry.groups.get(&old.monitor) {
-                group.workspace_leave(&ws);
-            }
-            if !workspaces.iter().any(|w| w.id == id) {
-                ws.removed();
-            }
-            changed = true;
-        }
-    }
-    // Groups that are gone.
-    let gone: Vec<MonitorId> = entry
-        .groups
-        .keys()
-        .filter(|m| !groups.iter().any(|(id, _)| id == *m))
-        .copied()
-        .collect();
-    for monitor in gone {
-        if let Some(group) = entry.groups.remove(&monitor) {
-            group.removed();
-            changed = true;
-        }
-    }
-    // New groups.
+    // New groups, first so a workspace moving to one can enter it.
     for (monitor, name) in groups {
         if entry.groups.contains_key(monitor) {
             continue;
@@ -146,6 +115,47 @@ fn reconcile<Bd: Backend + 'static>(
         }
         entry.groups.insert(*monitor, group);
         changed = true;
+    }
+    // Workspaces that are gone, or moved to another monitor: a moved one
+    // keeps its handle and changes group (removed only if the new group
+    // could not be created).
+    let stale: Vec<(DesktopId, Option<MonitorId>)> = entry
+        .workspaces
+        .iter()
+        .filter_map(|(id, (old, _))| match workspaces.iter().find(|w| w.id == *id) {
+            None => Some((*id, None)),
+            Some(w) if w.monitor != old.monitor => Some((*id, Some(w.monitor))),
+            Some(_) => None,
+        })
+        .collect();
+    for (id, moved_to) in stale {
+        let Some((old, ws)) = entry.workspaces.get_mut(&id) else {
+            continue;
+        };
+        if let Some(group) = entry.groups.get(&old.monitor) {
+            group.workspace_leave(ws);
+        }
+        changed = true;
+        if let Some((monitor, group)) = moved_to.and_then(|m| entry.groups.get(&m).map(|g| (m, g))) {
+            group.workspace_enter(ws);
+            old.monitor = monitor;
+            continue;
+        }
+        ws.removed();
+        entry.workspaces.remove(&id);
+    }
+    // Groups that are gone (their workspaces have left them above).
+    let gone: Vec<MonitorId> = entry
+        .groups
+        .keys()
+        .filter(|m| !groups.iter().any(|(id, _)| id == *m))
+        .copied()
+        .collect();
+    for monitor in gone {
+        if let Some(group) = entry.groups.remove(&monitor) {
+            group.removed();
+            changed = true;
+        }
     }
     // New and changed workspaces.
     for info in workspaces {

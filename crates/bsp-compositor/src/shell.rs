@@ -296,6 +296,7 @@ pub(crate) fn map_new_window<Bd: Backend + 'static>(
         return;
     }
     let wid = window.x11_surface().map_or(0, |x| x.window_id());
+    let awaiting = window.x11_surface().map(|_| crate::xwayland::await_rules(state, wid));
     let described = consequence.clone();
     let (c, i) = (class.clone(), instance.clone());
     crate::spawn::start_external_rules(
@@ -311,8 +312,9 @@ pub(crate) fn map_new_window<Bd: Backend + 'static>(
             if let Some(extra) = extra {
                 consequence.merge(&extra);
             }
-            // Closed while the command ran: nothing to manage.
-            if window.alive() {
+            // Closed (an X11 window also: unmapped, or mapped again, which
+            // started another command) while the command ran: nothing to manage.
+            if awaiting.is_none_or(|serial| crate::xwayland::rules_answered(state, wid, serial)) && window.alive() {
                 map_new_window_with(state, window, c, i, title, consequence);
             }
         }),

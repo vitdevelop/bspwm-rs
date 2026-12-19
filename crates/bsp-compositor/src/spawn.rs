@@ -160,8 +160,9 @@ fn kill_and_reap(mut child: std::process::Child) {
 /// Runs `external_rules_command` for a window that is about to be managed, without
 /// waiting for it: the command's standard output is read as it arrives (a
 /// calloop source), and `done` runs with the effects it printed once the command
-/// closes it, or with `None` if it cannot be started or does not answer within
-/// [`EXTERNAL_RULES_TIMEOUT`] (it is killed then). The command may call `bspc`
+/// closes it, or with `None` if it cannot be started. One that does not close
+/// it within [`EXTERNAL_RULES_TIMEOUT`] is killed, and `done` gets the effects
+/// it printed until then. The command may call `bspc`
 /// (most do), which only works because the compositor is free to answer.
 ///
 /// It gets bspwm's four arguments: the window id (decimal; 0 for a Wayland
@@ -219,8 +220,10 @@ pub fn start_external_rules<Bd: crate::state::Backend + 'static>(
     let child = Rc::new(RefCell::new(Some(child)));
     let token = Rc::new(Cell::new(None));
 
-    let (done_r, child_r) = (done.clone(), child.clone());
-    let mut output = Vec::new();
+    // Shared with the timeout, which applies what had arrived by then.
+    let output = Rc::new(RefCell::new(Vec::new()));
+
+    let (done_r, child_r, output_r) = (done.clone(), child.clone(), output.clone());
     let source = state.handle.insert_source(Generic::new(stdout, Interest::READ, Mode::Level), move |_, pipe, state| {
         // SAFETY: the pipe is only read here, never dropped through this reference.
         let pipe = unsafe { pipe.get_mut() };
@@ -228,7 +231,7 @@ pub fn start_external_rules<Bd: crate::state::Backend + 'static>(
         let finished = loop {
             match pipe.read(&mut buf) {
                 Ok(0) => break Some(true),
-                Ok(n) => output.extend_from_slice(&buf[..n]),
+                Ok(n) => output_r.borrow_mut().extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break None,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => break Some(false),
@@ -238,10 +241,14 @@ pub fn start_external_rules<Bd: crate::state::Backend + 'static>(
             return Ok(PostAction::Continue);
         };
         if let Some(mut c) = child_r.borrow_mut().take() {
-            let _ = c.wait();
+            // Closing its output need not mean it has exited: one still running
+            // is waited for off the event loop, which must not block on it.
+            if !matches!(c.try_wait(), Ok(Some(_))) {
+                crate::hotkeys::reap(c);
+            }
         }
         if let Some(done) = done_r.borrow_mut().take() {
-            let effects = ok.then(|| bsp_ipc::command::parse_rule_effects(&String::from_utf8_lossy(&output)));
+            let effects = ok.then(|| bsp_ipc::command::parse_rule_effects(&String::from_utf8_lossy(&output_r.borrow())));
             done(state, effects);
         }
         Ok(PostAction::Remove)
@@ -266,12 +273,16 @@ pub fn start_external_rules<Bd: crate::state::Backend + 'static>(
             tracing::warn!(command, "external_rules_command did not answer in time; killed");
             if let Some(mut c) = child.borrow_mut().take() {
                 let _ = c.kill();
-                let _ = c.wait();
+                crate::hotkeys::reap(c);
             }
             if let Some(t) = token.take() {
                 state.handle.remove(t);
             }
-            done(state, None);
+            // The effects it printed in time count; a word cut off by the
+            // timeout (after the last blank) does not.
+            let output = output.borrow();
+            let complete = output.iter().rposition(u8::is_ascii_whitespace).map_or(&[][..], |end| &output[..end]);
+            done(state, Some(bsp_ipc::command::parse_rule_effects(&String::from_utf8_lossy(complete))));
         }
         TimeoutAction::Drop
     });

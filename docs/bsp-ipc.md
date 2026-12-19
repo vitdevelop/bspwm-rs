@@ -32,7 +32,7 @@ Everything is implemented and tested end to end: wire framing, the full `bspc` a
 
 - **Cross-desktop/cross-monitor `node --swap`** is implemented (`exec::swap_across_desktops`, `Tree::swap_subtrees_with`): the subtrees exchange exact slots and keep their wire ids (`NodeRegistry::relocate_many`); floating rectangles are adapted to the other monitor.
 - **`wm --load-state`, `wm --adopt-orphans`**: no saved-state format or orphan-window concept exists yet.
-- **`rule --add`'s `monitor=`/`desktop=`/`node=`/`rectangle=`** are parsed, validated, kept as selector text in `RuleConsequence` (`monitor_desc`/`desktop_desc`/`node_desc`/`rect`) and applied by the compositor (`resolve_rule_target`); `honor_size_hints=` is parsed and listed but not applied.
+- **`rule --add`'s `monitor=`/`desktop=`/`node=`/`rectangle=`** are parsed, skipped when invalid, kept as selector text in `RuleConsequence` (`monitor_desc`/`desktop_desc`/`node_desc`/`rect`) and applied by the compositor (`resolve_rule_target`); `honor_size_hints=` is parsed and listed but not applied.
 - Every `subscribe --fifo` request is parsed but the FIFO itself is never created (`mkfifo` has no safe `std` wrapper); a subscriber always gets its report/events over the request connection itself.
 - The executor reports back whether a command changed anything and leaves *when* to push a fresh `report` line to `report`-subscribed connections to the caller, rather than replicating bspwm's `put_status(SBSC_MASK_REPORT)` call site by call site throughout `src/tree.c`/`src/desktop.c`/`src/monitor.c`.
 
@@ -87,17 +87,17 @@ None of these silently produce a wrong answer: every gap above is either a `Reso
 
 | Function | Signature | Behavior |
 | --- | --- | --- |
-| `NodeSelector::parse` / `DesktopSelector::parse` / `MonitorSelector::parse` | `fn(&str) -> Option<Self>` | Full `[REFERENCE#]DESCRIPTOR(.MODIFIER)*` grammar, including recursive references, `@`-paths, and `%name` |
-| `resolve_node` / `resolve_desktop` / `resolve_monitor` | `fn(Ctx, Coordinates, &Selector) -> Result<Coordinates, ResolveError>` | Resolves a parsed selector against a `bsp_core::wm::Wm`; see IPC progress for the unsupported subset |
+| `NodeSelector::parse` / `DesktopSelector::parse` / `MonitorSelector::parse` | `fn(&str) -> Option<Self>` | Full `[REFERENCE#]DESCRIPTOR(.MODIFIER)*` grammar, including recursive references, `@`-paths, `MONITOR_SEL:focused`/`MONITOR_SEL:^n`, and `%name`. Splits as bspwm's `*_from_desc()` do: the reference at the last `#` (with their `#`/`:` adjustments), modifiers on the descriptor (after the last `:`) only, a path's desktop at its last `:`; a leading `%` makes the whole rest a name. Each state, layer and split type is its own modifier option (`.!floating.!fullscreen` excludes both); bare desktop/monitor text is a `Lookup`, tried at resolution as index, id, then name |
+| `resolve_node` / `resolve_desktop` / `resolve_monitor` | `fn(Ctx, Coordinates, &Selector) -> Result<Coordinates, ResolveError>` | Resolves a parsed selector against a `bsp_core::wm::Wm`; see IPC progress for the unsupported subset. Search descriptors test every candidate: node `any` walks every node in pre-order (`find_any_node()`); desktop `next`/`prev` go on to the next monitor and around (`find_closest_desktop()`), desktop/monitor `any`, monitor `next`/`prev` and directions skip non-matching candidates; a desktop name gives the first desktop of that name matching the modifiers (`desktop_from_name()`); a numeric name is found after the index and id lookups find nothing. `.descendant_of`/`.ancestor_of` include the reference itself (`is_descendant()`) and never match on another desktop |
 
 ### `command`
 
 | Function | Signature | Behavior |
 | --- | --- | --- |
 | `parse` | `fn(&[String]) -> Result<Command, ParseError>` | Full request parse: domain word dispatch (bspwm: `messages.c` `process_message()`) |
-| `parse_node` / `parse_desktop` / `parse_monitor` / `parse_query` / `parse_rule` / `parse_wm` / `parse_subscribe` / `parse_quit` / `parse_config` | `fn(&[String]) -> Result<Command, ParseError>` | One per domain, mirroring `cmd_node()` … `cmd_config()`; every flag accepts both its short and long spelling |
+| `parse_node` / `parse_desktop` / `parse_monitor` / `parse_query` / `parse_rule` / `parse_wm` / `parse_subscribe` / `parse_quit` / `parse_config` | `fn(&[String]) -> Result<Command, ParseError>` | One per domain, mirroring `cmd_node()` … `cmd_config()`; every flag accepts both its short and long spelling. `rule -a` keeps the effect as given and skips unknown keys and bad values, as bspwm's `parse_key_value()` does when it applies the rule. A rectangle (`WxH+X+Y`) takes bspwm's `uint16_t` sizes and `int16_t` offsets |
 | `Command::is_read_only` | `fn(&self) -> bool` | `query`, `config KEY`, `wm -d`/`-g`: with no event, nothing changed and the compositor sends no report |
-| `parse_output` / `parse_input` | `fn(&[String]) -> Result<Command, ParseError>` | Not bspwm domains — this project's own `xrandr`/`setxkbmap`/`xset r rate`/`xinput` replacements (`docs/design.md`) |
+| `parse_output` / `parse_input` | `fn(&[String]) -> Result<Command, ParseError>` | Not bspwm domains — this project's own `xrandr`/`setxkbmap`/`xset r rate`/`xinput` replacements (`docs/design.md`). Scale and acceleration must be finite, a mode's refresh at least 1 mHz once rounded, repeat rate and delay not negative |
 
 ### `registry`
 
@@ -130,7 +130,7 @@ None of these silently produce a wrong answer: every gap above is either a `Reso
 
 | Function | Signature | Behavior |
 | --- | --- | --- |
-| `execute` | `fn(&mut ExecCtx<A>, &Command) -> (Reply, Vec<Event>)` | Runs any `Command` but `Subscribe`/`Quit` (the server handles those directly) against `bsp-core`, mirroring `src/messages.c`'s `cmd_node()` … `cmd_config()` |
+| `execute` | `fn(&mut ExecCtx<A>, &Command) -> (Reply, Vec<Event>)` | Runs any `Command` but `Subscribe`/`Quit` (the server handles those directly) against `bsp-core`, mirroring `src/messages.c`'s `cmd_node()` … `cmd_config()`. In `node`, the reference and target are kept by wire id and found again before each action, so they stay the same nodes after `-d`/`-m`/`-n`/`-s` or a sticky node following a desktop switch (bspwm keeps `node_t` pointers); desktop and monitor selectors stay relative to the desktop the command started on, node selectors to where the reference node is now; an action whose target is gone fails. `query`'s `-m`/`-d`/`-n` each keep their own location (bspwm's `trg` pointers), `-T` showing the node if one is named, else the desktop, else the monitor. `wm -O` swaps the named monitors into place one `swap_monitors()` at a time (`monitor_swap` each, focus kept) |
 | `build_report` | `fn(&Wm) -> Report` | Builds the current `subscribe report`/`wm -g` line from live state; it starts with `bspc config status_prefix` (default `W`, `print_report()`). `node -t` reports the left state `off` and then the new one `on` as two `node_state` events. |
 | `exec::focus_node` | `fn(&mut ExecCtx<A>, Coordinates, &mut Vec<Event>) -> bool` | `src/tree.c` `focus_node()`: focuses a node (an empty node means the desktop's own focused node, else the last focused, else the first focusable leaf); fails on a hidden node; clears the urgent flag; lowers fullscreen windows that would cover it; reports `monitor_focus`, `desktop_focus`, `node_focus` (none for an empty desktop). The compositor calls it for clicks, new windows and activation, so those report like `bspc node -f` |
 | `exec::activate_node` | `fn(&mut ExecCtx<A>, Coordinates, &mut Vec<Event>) -> bool` | `src/tree.c` `activate_node()`: sets a desktop's remembered focus without moving the focus; fails on the focused desktop; reports `node_activate` |
@@ -140,7 +140,7 @@ None of these silently produce a wrong answer: every gap above is either a `Reso
 | `desktop -r` (`exec::remove_desktop_merging`) | — | `messages.c` `-r`: the desktop's windows move to the previous desktop (the next for the first) with `transfer_node()`, then it is removed; the last desktop of a monitor stays. It used to refuse an occupied desktop |
 | `exec::resolve_rule_target` | `fn(&ExecCtx<A>, &RuleConsequence) -> Option<Coordinates>` | Where a matched rule's `node=`/`desktop=`/`monitor=` puts a new window (the insertion anchor is the result's node); `None` for no target, a selector that matches nothing, or a sticky window |
 | `Adapter::pointer_state` | `fn(&self) -> (Option<(i32, i32)>, Option<WindowId>)` | Pointer position and the window under it, for `pointed` (default: none) |
-| `command::parse_rule_effects` | `fn(&str) -> RuleConsequence` | Parses the `key=value` words `external_rules_command` prints; unknown words are skipped |
+| `command::parse_rule_effects` | `fn(&str) -> RuleConsequence` | Parses the `key=value` words `external_rules_command` prints; unknown words and bad values (a `split_ratio` outside `0 < r < 1`) are skipped |
 | `exec::stack_node` / `exec::unstack_node` | `fn(&mut ExecCtx<A>, Coordinates, bool, &mut Vec<Event>)` / `fn(&mut Wm, Coordinates, NodeId)` | `src/stack.c` `stack()` for a node's windows (`node_stack` events) and `remove_stack_node()`; `focus_node`, `activate_node`, `transfer_node`, `node -t` and `node -l` call them |
 | `exec::set_urgent` | `fn(&mut ExecCtx<A>, Coordinates, bool, &mut Vec<Event>)` | `src/tree.c` `set_urgent()`: `node_flag ... urgent on/off`; a window already focused on the focused desktop cannot become urgent |
 | `exec::Coordinates` | struct | Monitor index, desktop index and optional node of a target; re-exported for the compositor's calls above |

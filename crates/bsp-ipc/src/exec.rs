@@ -151,6 +151,40 @@ fn wid<A: Adapter>(ctx: &ExecCtx<A>, c: Coordinates) -> WireNodeId {
     ctx.registry.id_of(desktop_id(ctx.wm, c), n).unwrap_or(0)
 }
 
+/// A desktop, and maybe a node on it, kept by identity rather than by index:
+/// the node by its wire id (every node has one, receptacles and splits
+/// included), the desktop by its id. Unlike a [`Coordinates`]' arena `NodeId`,
+/// this stays valid when the node moves to another desktop's tree, as bspwm's
+/// `node_t` pointers do.
+#[derive(Debug, Clone, Copy)]
+struct Tracked {
+    desktop: DesktopId,
+    node: Option<WireNodeId>,
+}
+
+fn track<A: Adapter>(ctx: &mut ExecCtx<A>, c: Coordinates) -> Tracked {
+    let desktop = desktop_id(ctx.wm, c);
+    let node = c.node.map(|n| match ctx.registry.id_of(desktop, n) {
+        Some(id) => id,
+        None => ctx.registry.register(desktop, n),
+    });
+    Tracked { desktop, node }
+}
+
+/// Where `t` is now: its node wherever it was moved to (`None` if it is gone),
+/// or, with no node, its desktop.
+fn locate<A: Adapter>(ctx: &ExecCtx<A>, t: Tracked) -> Option<Coordinates> {
+    let Some(id) = t.node else { return locate_desktop(ctx, t.desktop) };
+    let (desktop, n) = ctx.registry.lookup(id)?;
+    let c = Coordinates { node: Some(n), ..locate_desktop(ctx, desktop)? };
+    tree(ctx.wm, c).contains(n).then_some(c)
+}
+
+fn locate_desktop<A: Adapter>(ctx: &ExecCtx<A>, desktop: DesktopId) -> Option<Coordinates> {
+    let (monitor, desktop) = resolve_ctx(ctx).locate_desktop(desktop)?;
+    Some(Coordinates { monitor, desktop, node: None })
+}
+
 /// Returns two mutable tree borrows for `a` and `b`, which must name
 /// different `(monitor, desktop)` slots. Needed because
 /// [`bsp_core::tree::Tree::transplant_to`] takes `&mut self` and
@@ -361,25 +395,46 @@ fn exec_node<A: Adapter>(
     selector: Option<&NodeSelector>,
     actions: &[NodeAction],
 ) -> (Reply, Vec<Event>) {
-    let Some(reference) = focused_coords(ctx) else {
+    let Some(focused) = focused_coords(ctx) else {
         return (
             Reply::Fail("node: Missing arguments.\n".to_string()),
             Vec::new(),
         );
     };
     let mut trg = match selector {
-        Some(sel) => match resolve_node(ctx, reference, sel) {
+        Some(sel) => match resolve_node(ctx, focused, sel) {
             Ok(c) => c,
             Err(e) => return (resolve_err_reply(e, "node"), Vec::new()),
         },
-        None => reference,
+        None => focused,
     };
+    // An action can move `ref`'s or `trg`'s node to another tree (`-d`, `-m`,
+    // `-n`, `-s`, or a sticky node following a desktop switch), leaving its
+    // `NodeId` stale: both are found again before each action.
+    let ref_t = track(ctx, focused);
+    let trg_t = track(ctx, trg);
 
     let mut events = Vec::new();
     let mut changed = false;
     let mut fail: Option<String> = None;
 
     'actions: for action in actions {
+        // bspwm's `cmd_node()` never changes `ref.monitor`/`ref.desktop`, which
+        // desktop and monitor selectors are relative to; node selectors are
+        // relative to the reference node where it is now (its desktop alone if
+        // it is gone). `trg` is the same node wherever it went.
+        let Some(ref_desktop) = locate_desktop(ctx, ref_t.desktop) else {
+            fail = Some(String::new());
+            break 'actions;
+        };
+        let reference = locate(ctx, ref_t).unwrap_or(ref_desktop);
+        match locate(ctx, trg_t) {
+            Some(c) => trg = c,
+            None => {
+                fail = Some(String::new());
+                break 'actions;
+            }
+        }
         match action {
             NodeAction::Focus(sel) => {
                 let dst = match resolve_or_default(ctx, reference, sel.as_ref(), trg) {
@@ -408,7 +463,7 @@ fn exec_node<A: Adapter>(
                 }
             }
             NodeAction::ToDesktop(sel, follow) => {
-                let dst = match resolve_desktop(ctx, reference, sel) {
+                let dst = match resolve_desktop(ctx, ref_desktop, sel) {
                     Ok(c) => c,
                     Err(e) => {
                         fail = Some(resolve_err_reply(e, "node -d").into_message());
@@ -428,7 +483,7 @@ fn exec_node<A: Adapter>(
                 }
             }
             NodeAction::ToMonitor(sel, follow) => {
-                let m = match resolve_monitor(ctx, reference, sel) {
+                let m = match resolve_monitor(ctx, ref_desktop, sel) {
                     Ok(c) => c,
                     Err(e) => {
                         fail = Some(resolve_err_reply(e, "node -m").into_message());
@@ -2148,7 +2203,9 @@ fn do_swap<A: Adapter>(
     if follow {
         focus_node(ctx, src, events);
     }
-    Ok(dst)
+    // bspwm's `cmd_node()` takes only `dst`'s monitor and desktop into `trg`:
+    // the target stays the node it swapped.
+    Ok(src)
 }
 
 // ======================= desktop =======================
@@ -2544,8 +2601,11 @@ fn exec_query<A: Adapter>(ctx: &mut ExecCtx<A>, q: &QueryCommand) -> Reply {
         None => focused,
     };
 
-    // bspwm: `trg`, built up by `-m/-d/-n` in order.
-    let (mut trg_monitor, mut trg_desktop, mut trg_node): (Option<usize>, Option<usize>, Option<NodeId>) = (None, None, None);
+    // bspwm: `trg`, built up by `-m/-d/-n` in order. Its fields are pointers,
+    // each naming its monitor, desktop or node wherever that is, so each is
+    // kept with its own location: `-m SEL` after `-d SEL` leaves a desktop of
+    // another monitor in place.
+    let (mut trg_monitor, mut trg_desktop, mut trg_node): (Option<usize>, Option<Coordinates>, Option<Coordinates>) = (None, None, None);
     for target in &q.targets {
         match target {
             QueryTarget::Monitor(Some(sel)) => match resolve_monitor(ctx, monitor_ref, sel) {
@@ -2554,19 +2614,21 @@ fn exec_query<A: Adapter>(ctx: &mut ExecCtx<A>, q: &QueryCommand) -> Reply {
             },
             QueryTarget::Monitor(None) => (trg_monitor, trg_desktop, trg_node) = (Some(monitor_ref.monitor), None, None),
             QueryTarget::Desktop(Some(sel)) => match resolve_desktop(ctx, desktop_ref, sel) {
-                Ok(c) => (trg_monitor, trg_desktop) = (Some(c.monitor), Some(c.desktop)),
+                Ok(c) => (trg_monitor, trg_desktop) = (Some(c.monitor), Some(Coordinates { node: None, ..c })),
                 Err(e) => return resolve_err_reply(e, "query -d"),
             },
-            QueryTarget::Desktop(None) => (trg_monitor, trg_desktop, trg_node) = (Some(desktop_ref.monitor), Some(desktop_ref.desktop), None),
+            QueryTarget::Desktop(None) => (trg_monitor, trg_desktop, trg_node) = (Some(desktop_ref.monitor), Some(desktop_ref), None),
             QueryTarget::Node(Some(sel)) => match resolve_node(ctx, node_ref, sel) {
-                Ok(c) if c.node.is_some() => (trg_monitor, trg_desktop, trg_node) = (Some(c.monitor), Some(c.desktop), c.node),
+                Ok(c) if c.node.is_some() => (trg_monitor, trg_desktop, trg_node) = (Some(c.monitor), Some(Coordinates { node: None, ..c }), Some(c)),
                 Ok(_) => return Reply::Fail(String::new()),
                 Err(e) => return resolve_err_reply(e, "query -n"),
             },
             QueryTarget::Node(None) => {
                 // bspwm: `trg = node_ref`, and nothing focused fails.
-                let Some(n) = node_ref.node else { return Reply::Fail(String::new()) };
-                (trg_monitor, trg_desktop, trg_node) = (Some(node_ref.monitor), Some(node_ref.desktop), Some(n));
+                if node_ref.node.is_none() {
+                    return Reply::Fail(String::new());
+                }
+                (trg_monitor, trg_desktop, trg_node) = (Some(node_ref.monitor), Some(Coordinates { node: None, ..node_ref }), Some(node_ref));
             }
         }
     }
@@ -2577,7 +2639,7 @@ fn exec_query<A: Adapter>(ctx: &mut ExecCtx<A>, q: &QueryCommand) -> Reply {
             && q.monitor_filter.as_ref().is_none_or(|f| resolve_impl::monitor_matches(rctx, Coordinates { monitor: mi, desktop: 0, node: None }, f))
     };
     let desktop_ok = |mi: usize, di: usize| {
-        trg_desktop.is_none_or(|t| (trg_monitor, t) == (Some(mi), di))
+        trg_desktop.is_none_or(|t| (t.monitor, t.desktop) == (mi, di))
             && q.desktop_filter.as_ref().is_none_or(|f| resolve_impl::desktop_matches(rctx, Coordinates { monitor: mi, desktop: di, node: None }, desktop_ref, f))
     };
 
@@ -2596,7 +2658,7 @@ fn exec_query<A: Adapter>(ctx: &mut ExecCtx<A>, q: &QueryCommand) -> Reply {
                     let loc = Coordinates { monitor: mi, desktop: di, node: None };
                     for id in rctx.tree(loc).node_ids() {
                         let c = Coordinates { node: Some(id), ..loc };
-                        if trg_node.is_some_and(|t| t != id) {
+                        if trg_node.is_some_and(|t| t != c) {
                             continue;
                         }
                         if q.node_filter.as_ref().is_some_and(|f| !resolve_impl::node_matches(rctx, c, node_ref, f)) {
@@ -2646,15 +2708,15 @@ fn exec_query<A: Adapter>(ctx: &mut ExecCtx<A>, q: &QueryCommand) -> Reply {
                 |d: DesktopId, n: NodeId| -> u32 { ctx.registry.id_of(d, n).unwrap_or(0) };
             let adapter = &*ctx.adapter;
             let names = |w: WindowId| adapter.window_class(w);
+            let shown = |c: Coordinates| ctx.wm.monitors[c.monitor].focused == Some(c.desktop);
+            // bspwm: the node if one is named, else the desktop, else the monitor.
             let json = match (trg_desktop, trg_node) {
-                (Some(di), Some(n)) => {
-                    let d = &ctx.wm.monitors[mi].desktops[di];
-                    let shown = ctx.wm.monitors[mi].focused == Some(di);
-                    serde_json::to_string(&JsonNode::from_tree(&d.tree, d.id, n, shown, &node_id, &names))
+                (_, Some(c @ Coordinates { node: Some(n), .. })) => {
+                    let d = &ctx.wm.monitors[c.monitor].desktops[c.desktop];
+                    serde_json::to_string(&JsonNode::from_tree(&d.tree, d.id, n, shown(c), &node_id, &names))
                 }
-                (Some(di), None) => {
-                    let shown = ctx.wm.monitors[mi].focused == Some(di);
-                    serde_json::to_string(&JsonDesktop::from_desktop(&ctx.wm.monitors[mi].desktops[di], shown, &node_id, &names))
+                (Some(c), _) => {
+                    serde_json::to_string(&JsonDesktop::from_desktop(&ctx.wm.monitors[c.monitor].desktops[c.desktop], shown(c), &node_id, &names))
                 }
                 _ => serde_json::to_string(&JsonMonitor::from_monitor(&ctx.wm.monitors[mi], &node_id, &names)),
             };
@@ -2805,25 +2867,20 @@ fn exec_wm<A: Adapter>(ctx: &mut ExecCtx<A>, actions: &[WmAction]) -> (Reply, Ve
                 });
             }
             WmAction::ReorderMonitors(names) => {
-                let mut order = Vec::new();
-                for name in names {
-                    if let Some(idx) = ctx.wm.monitors.iter().position(|m| &m.name == name) {
-                        order.push(idx);
+                // bspwm: `cmd_wm()`'s `-O`: the i-th name (a monitor name, not a
+                // selector: `locate_monitor()`) is swapped into the i-th place; an
+                // unknown name leaves that place as it is.
+                for (i, name) in names.iter().enumerate().take(ctx.wm.monitors.len()) {
+                    let Some(dst) = ctx.wm.monitors.iter().position(|m| &m.name == name) else { continue };
+                    if dst == i {
+                        continue;
                     }
+                    events.push(Event::MonitorSwap {
+                        src: monitor_wire_id(ctx.wm, i),
+                        dst: monitor_wire_id(ctx.wm, dst),
+                    });
+                    ctx.wm.swap_monitors(i, dst);
                 }
-                let mut reordered: Vec<Monitor> =
-                    order.iter().map(|&i| ctx.wm.monitors[i].clone()).collect();
-                let mut rest: Vec<Monitor> = ctx
-                    .wm
-                    .monitors
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !order.contains(i))
-                    .map(|(_, m)| m.clone())
-                    .collect();
-                reordered.append(&mut rest);
-                ctx.wm.monitors = reordered;
-                ctx.wm.refresh_sole();
             }
             WmAction::AdoptOrphans => {
                 fail =
@@ -3087,10 +3144,10 @@ fn set_setting<A: Adapter>(
             }
         }
         "border_width" => {
-            let Ok(v) = value.parse::<u32>() else {
+            // bspwm's `unsigned int`, in what a border width is stored as here.
+            let Some(v) = value.parse::<u32>().ok().and_then(|v| i32::try_from(v).ok()) else {
                 return Reply::Fail(format!("config: {name}: Invalid value: '{value}'.\n"));
             };
-            let v = v as i32;
             // bspwm: `SET_DEF_DEFMON_DEFDESK_WIN`: the windows of a node, of a
             // desktop, of a monitor or of everything, and the default of each
             // container along the way.
@@ -4382,6 +4439,64 @@ mod tests {
         assert!(wm.monitors[0].desktops[0].tree.root.is_none());
     }
 
+    /// The window of the marked leaves of desktop `di` of monitor `mi`.
+    fn marked_windows(wm: &Wm, mi: usize, di: usize) -> Vec<u32> {
+        let t = &wm.monitors[mi].desktops[di].tree;
+        t.node_ids().into_iter().filter(|&n| t.node(n).marked).filter_map(|n| t.node(n).client.as_ref().map(|c| c.window.0)).collect()
+    }
+
+    #[test]
+    fn node_actions_after_a_move_follow_the_moved_node() {
+        // bspwm's `cmd_node()` holds `ref` and `trg` as node pointers, which stay
+        // valid after `-d`/`-m` move the node to another desktop.
+        for cmd in ["node -d ^2 -f west", "node -d ^2 -f next.local", "node -m next -f @brother", "node -d ^2 -d next -g marked=on"] {
+            let (mut wm, mut registry, mut adapter) = fixture();
+            run(&mut wm, &mut registry, &mut adapter, cmd);
+        }
+        // West of window 1, now on HDMI-A-1, is window 2.
+        let (mut wm, mut registry, mut adapter) = fixture();
+        let (reply, _) = run(&mut wm, &mut registry, &mut adapter, "node -m next --follow -f west");
+        assert_eq!(reply, Reply::Ok(String::new()));
+        assert_eq!((wm.focused_monitor, focused_window(&wm)), (Some(0), Some(WindowId(2))));
+        // `-d next` is relative to the desktop the command started on.
+        let (mut wm, mut registry, mut adapter) = fixture();
+        let settings = wm.settings.clone();
+        wm.monitors[0].add_desktop(Desktop::new(bsp_core::id::DesktopId(3), Some("III"), &settings));
+        let (reply, _) = run(&mut wm, &mut registry, &mut adapter, "node -d II -d next -g marked=on");
+        assert_eq!(reply, Reply::Ok(String::new()));
+        assert_eq!(marked_windows(&wm, 0, 1), [1]);
+        // A split keeps its identity too.
+        let (mut wm, mut registry, mut adapter) = fixture();
+        let (reply, _) = run(&mut wm, &mut registry, &mut adapter, "node @/ -d II -g locked=on");
+        assert_eq!(reply, Reply::Ok(String::new()));
+        let t = &wm.monitors[1].desktops[0].tree;
+        assert!(t.node(t.root.unwrap()).locked && t.node(t.root.unwrap()).client.is_none());
+    }
+
+    #[test]
+    fn a_sticky_target_carried_to_another_desktop_by_a_focus_stays_the_target() {
+        let (mut wm, mut registry, mut adapter) = fixture();
+        let settings = wm.settings.clone();
+        wm.monitors[0].add_desktop(Desktop::new(bsp_core::id::DesktopId(3), Some("III"), &settings));
+        let w3 = wm.monitors[0].desktops[1].tree.new_client_node(&settings, Client::new(WindowId(3), 1));
+        wm.monitors[0].desktops[1].tree.insert_node(&settings, w3, None);
+        run(&mut wm, &mut registry, &mut adapter, "node -g sticky=on");
+        // Focusing III brings the sticky window 1 along; `-g` still means it.
+        let (reply, _) = run(&mut wm, &mut registry, &mut adapter, "node -f @III:/ -g marked=on");
+        assert_eq!(reply, Reply::Ok(String::new()));
+        assert_eq!(marked_windows(&wm, 0, 1), [1]);
+        run(&mut wm, &mut registry, &mut adapter, "node -f @III:/ -f west");
+    }
+
+    #[test]
+    fn after_a_swap_on_one_desktop_the_target_is_still_the_swapped_node() {
+        // bspwm: `cmd_node()`'s `-s` copies only `dst.monitor`/`dst.desktop` into `trg`.
+        let (mut wm, mut registry, mut adapter) = fixture();
+        let (reply, _) = run(&mut wm, &mut registry, &mut adapter, "node -s east -g marked=on");
+        assert_eq!(reply, Reply::Ok(String::new()));
+        assert_eq!(marked_windows(&wm, 0, 0), [1]);
+    }
+
     fn lines(reply: Reply) -> Vec<String> {
         match reply {
             Reply::Ok(s) => s.lines().map(String::from).collect(),
@@ -4407,6 +4522,24 @@ mod tests {
         assert!(q("query -T").is_empty());
         let args: Vec<String> = "query -M -d .occupied".split(' ').map(String::from).collect();
         assert!(command::parse(&args).is_err());
+    }
+
+    #[test]
+    fn query_targets_of_different_monitors_keep_their_own_locations() {
+        // bspwm: `cmd_query()`'s `trg` holds pointers: `-m` after `-d` replaces only
+        // the monitor, and `-T` shows the node if one is named, else the desktop.
+        let (mut wm, mut registry, mut adapter) = fixture();
+        let settings = wm.settings.clone();
+        wm.monitors[0].add_desktop(Desktop::new(bsp_core::id::DesktopId(3), Some("III"), &settings));
+        let mut q = |cmd: &str| run(&mut wm, &mut registry, &mut adapter, cmd).0;
+        let tree = q("query -T -d ^2 -m HDMI-A-1");
+        assert!(matches!(&tree, Reply::Ok(s) if s.contains("\"name\":\"III\"")), "{tree:?}");
+        let tree = q("query -T -n focused -d ^3");
+        assert!(matches!(&tree, Reply::Ok(s) if s.contains("\"client\":{")), "{tree:?}");
+        // The listings need every part of `trg` to match.
+        assert!(matches!(q("query -D -d ^2 -m HDMI-A-1"), Reply::Fail(_)));
+        assert!(matches!(q("query -N -n focused -d ^3"), Reply::Fail(_)));
+        assert_eq!(lines(q("query -D -m HDMI-A-1 -d ^2 --names")), ["III"]);
     }
 
     #[test]
@@ -4486,6 +4619,32 @@ mod tests {
         assert_eq!(wm.monitors[0].name, "HDMI-A-1");
         assert_eq!(wm.monitors[1].name, "eDP-1");
         assert!(events.iter().any(|e| e.kind() == EventKind::MonitorSwap));
+    }
+
+    #[test]
+    fn wm_reorder_monitors_swaps_them_into_place_keeping_the_focus() {
+        // bspwm: `cmd_wm()`'s `-O`, one `swap_monitors()` per place.
+        let (mut wm, mut registry, mut adapter) = fixture();
+        let names = |wm: &Wm| wm.monitors.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        let (reply, events) = run(&mut wm, &mut registry, &mut adapter, "wm -O HDMI-A-1 eDP-1");
+        assert_eq!(reply, Reply::Ok(String::new()));
+        assert_eq!(names(&wm), ["HDMI-A-1", "eDP-1"]);
+        assert_eq!(wm.monitors[wm.focused_monitor.unwrap()].name, "eDP-1");
+        let swaps: Vec<_> = events.iter().filter_map(|e| match e {
+            Event::MonitorSwap { src, dst } => Some((*src, *dst)),
+            _ => None,
+        }).collect();
+        assert_eq!(swaps, [(1, 2)]);
+        // A repeated name swaps again rather than copying the monitor.
+        let (_, events) = run(&mut wm, &mut registry, &mut adapter, "wm -O eDP-1 eDP-1");
+        assert_eq!(names(&wm), ["HDMI-A-1", "eDP-1"]);
+        assert_eq!(events.iter().filter(|e| e.kind() == EventKind::MonitorSwap).count(), 2);
+        assert_eq!(wm.monitors.iter().map(|m| m.desktops.len()).sum::<usize>(), 2);
+        // Unknown names keep their place.
+        let (reply, events) = run(&mut wm, &mut registry, &mut adapter, "wm -O nope HDMI-A-1");
+        assert_eq!(reply, Reply::Ok(String::new()));
+        assert_eq!(names(&wm), ["eDP-1", "HDMI-A-1"]);
+        assert_eq!(events.iter().filter(|e| e.kind() == EventKind::MonitorSwap).count(), 1);
     }
 
     #[test]
@@ -4736,6 +4895,19 @@ mod tests {
         assert_eq!(wm.monitors[1].desktops[0].border_width, 4);
         let (reply, _) = run(&mut wm, &mut registry, &mut adapter, "config border_width x");
         assert!(matches!(reply, Reply::Fail(_)));
+    }
+
+    #[test]
+    fn config_border_width_refuses_what_does_not_fit_a_border_width() {
+        // bspwm: `set_setting()` reads an `unsigned int`; one past `i32::MAX`
+        // used to read back negative.
+        let (mut wm, mut registry, mut adapter) = fixture();
+        for bad in ["4294967295", "2147483648", "-1"] {
+            let (reply, _) = run(&mut wm, &mut registry, &mut adapter, &format!("config border_width {bad}"));
+            assert_eq!(reply, Reply::Fail(format!("config: border_width: Invalid value: '{bad}'.\n")));
+        }
+        let (reply, _) = run(&mut wm, &mut registry, &mut adapter, "config border_width");
+        assert_eq!(reply, Reply::Ok(format!("{}\n", Settings::default().border_width)));
     }
 
     #[test]

@@ -428,6 +428,11 @@ fn apply_hardware_changes<Bd: Backend + 'static>(
             OutputAction::SetMode(mode) => match state.backend_data.set_output_mode(&output, mode) {
                 Ok(wl_mode) => output.change_current_state(Some(wl_mode), None, None, None),
                 Err(msg) => {
+                    // The model already took the requested mode: put back the
+                    // one still in use, or it is reported as current.
+                    if let (Some(current), Some(hw)) = (output.current_mode(), state.adapter.hw.outputs.iter_mut().find(|o| o.name == name)) {
+                        hw.mode = bsp_ipc::command::OutputMode { width: current.size.w, height: current.size.h, refresh_mhz: current.refresh };
+                    }
                     first_error.get_or_insert(msg);
                     continue;
                 }

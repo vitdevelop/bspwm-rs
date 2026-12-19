@@ -16,12 +16,14 @@ use crate::state::{Backend, State};
 /// output goes (a stale global would still be offered to clients).
 pub struct OutputGlobal(pub GlobalId);
 
-/// `output` is gone: its surfaces, global and hardware entry go, and its
-/// monitor is unwired, or merged into another and removed when `merge` (or
-/// `remove_unplugged_monitors`) says so.
+/// `output` is gone: its surfaces, gamma and power controls, global and
+/// hardware entry go, and its monitor is unwired, or merged into another and
+/// removed when `merge` (or `remove_unplugged_monitors`) says so.
 pub fn output_removed<Bd: Backend + 'static>(state: &mut State<Bd>, output: &Output, merge: bool) {
     let name = output.name();
     crate::layers::close_all(output);
+    crate::gamma::output_removed(state, output);
+    crate::output_power::output_removed(state, output);
     state.space.unmap_output(output);
     if let Some(OutputGlobal(global)) = output.user_data().get::<OutputGlobal>() {
         state.display_handle.remove_global::<State<Bd>>(global.clone());

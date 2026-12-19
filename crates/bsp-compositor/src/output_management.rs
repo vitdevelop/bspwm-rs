@@ -324,8 +324,9 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrOutputModeV1, ModeData, State<Bd>> for 
     }
 }
 
-/// Checks (and, with `apply`, queues) every change in `config`. `Err` is
-/// why the configuration cannot be honoured.
+/// Checks (and, with `apply`, records and queues) every change in `config`,
+/// as a whole: nothing is recorded unless all are accepted. `Err` is why the
+/// configuration cannot be honoured.
 fn evaluate<Bd: Backend + 'static>(state: &mut State<Bd>, config: &Config, apply: bool) -> Result<(), String> {
     let outputs = state.adapter.hw.outputs.clone();
     // A real output cannot be switched off. Switching a virtual one off removes
@@ -371,14 +372,13 @@ fn evaluate<Bd: Backend + 'static>(state: &mut State<Bd>, config: &Config, apply
         }
     }
     actions.extend(removals);
-    for (name, action) in &actions {
-        if apply {
-            state.adapter.hw.set_output(name, action)?;
-        } else {
-            state.adapter.hw.check_output(name, action)?;
-        }
+    // All or nothing: a rejected action must not leave the earlier ones in
+    // the model.
+    if apply {
+        state.adapter.hw.set_outputs(&actions)
+    } else {
+        state.adapter.hw.check_outputs(&actions)
     }
-    Ok(())
 }
 
 impl<Bd: Backend + 'static> Dispatch<ZwlrOutputConfigurationV1, ConfigData, State<Bd>> for State<Bd> {

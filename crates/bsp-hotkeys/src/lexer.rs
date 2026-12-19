@@ -35,10 +35,10 @@ pub struct RawBinding {
 /// - Trailing whitespace on every line, and leading whitespace on a
 ///   command line, is trimmed before use.
 /// - A line ending (after trimming) in `\` continues its own category's
-///   buffer onto the next physical line, verbatim (including the `\`
-///   itself: whether that produces an escaped separator or a literal
-///   backslash in the final chain/command text is for `expand`'s
-///   `get_token` to decide, exactly as in bspwm) — it does *not* yet
+///   buffer onto the next physical line: the `\` is dropped and the next
+///   line, with its leading whitespace trimmed, is appended right after
+///   the text before it (`load_config()`'s `offset += end - start`
+///   makes the next `snprintf` overwrite the `\`) — it does *not* yet
 ///   trigger emitting a binding. The continuation line's own first
 ///   character still decides its category, same as any other line: an
 ///   indented continuation of a chain line would misclassify as a
@@ -82,14 +82,17 @@ pub fn parse(contents: &str) -> Vec<RawBinding> {
         } else {
             &mut command
         };
-        if continuing {
-            target.push_str(trimmed);
-        } else {
+        // A trailing `\` is overwritten by the next line, not kept.
+        let (text, continued) = match trimmed.strip_suffix('\\') {
+            Some(rest) => (rest, true),
+            None => (trimmed, false),
+        };
+        if !continuing {
             target.clear();
-            target.push_str(trimmed);
         }
+        target.push_str(text);
 
-        if trimmed.ends_with('\\') {
+        if continued {
             continuing = true;
             continue;
         }
@@ -163,10 +166,10 @@ mod tests {
         // misclassify as a command line instead (a real bspwm/sxhkd
         // gotcha, not a simplification made here).
         let out = parse("super + \\\nw\n\tfirefox\n");
-        // The continuation concatenates verbatim, backslash included —
-        // matching bspwm exactly; downstream (`expand`'s `get_token`)
-        // is what gives that embedded `\` any meaning.
-        assert_eq!(out[0].chain, "super + \\w");
+        // sxhkd's `load_config()` overwrites the `\` with the next line.
+        assert_eq!(out[0].chain, "super + w");
+        let out = parse("super + \\\nq\n\tfirefox\n");
+        assert_eq!(out[0].chain, "super + q");
     }
 
     #[test]
@@ -174,8 +177,10 @@ mod tests {
         let out = parse("super + w\n\tbspc node -f west \\\n\t|| bspc monitor -f west\n");
         assert_eq!(
             out[0].command,
-            "bspc node -f west \\|| bspc monitor -f west"
+            "bspc node -f west || bspc monitor -f west"
         );
+        let out = parse("super + w\n\techo a \\\n\t| cat\n");
+        assert_eq!(out[0].command, "echo a | cat");
     }
 
     #[test]

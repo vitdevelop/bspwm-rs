@@ -107,6 +107,7 @@ pub fn create<Bd: Backend + 'static>(state: &mut State<Bd>, mode: Option<OutputM
     output.change_current_state(Some(wl_mode), Some(Transform::Normal), Some(Scale::Integer(1)), Some(position));
     output.user_data().insert_if_missing(|| HeadlessOutput(global));
     state.space.map_output(&output, position);
+    crate::session_lock::output_added(state, &output);
 
     let settings = state.wm.settings.clone();
     let monitor_id = state.wm.next_monitor_id();

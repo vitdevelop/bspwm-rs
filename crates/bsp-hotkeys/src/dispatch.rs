@@ -58,10 +58,10 @@ fn starts_with_bare_bspc(command: &str) -> bool {
 }
 
 /// Splits `s` on unquoted whitespace, honoring single and double
-/// quotes (stripped from the output, no escaping inside them — bspc
-/// arguments never need it), and bails to `None` ("needs a shell") the
-/// moment an unquoted shell metacharacter or an unbalanced quote is
-/// found. Deliberately conservative: a missed optimization is harmless
+/// quotes (stripped from the output), and bails to `None` ("needs a
+/// shell") the moment an unquoted shell metacharacter, a `$`, `` ` `` or
+/// `\` inside double quotes, an unquoted word starting with `#`, or an
+/// unbalanced quote is found. Deliberately conservative: a missed optimization is harmless
 /// (the shell path still works), a wrong split is not.
 fn tokenize(s: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
@@ -71,6 +71,8 @@ fn tokenize(s: &str) -> Option<Vec<String>> {
 
     for c in s.chars() {
         match quote {
+            // `$`, `` ` `` and `\` still expand inside double quotes.
+            Some('"') if matches!(c, '$' | '`' | '\\') => return None,
             Some(q) => {
                 if c == q {
                     quote = None;
@@ -89,6 +91,8 @@ fn tokenize(s: &str) -> Option<Vec<String>> {
                 }
             }
             None if is_shell_metacharacter(c) => return None,
+            // An unquoted word starting with `#` begins a shell comment.
+            None if c == '#' && !in_token => return None,
             None => {
                 current.push(c);
                 in_token = true;
@@ -208,5 +212,22 @@ mod tests {
     fn dollar_variable_expansion_falls_back_to_a_shell() {
         let cmd = "bspc node -f $DIR";
         assert_eq!(classify(cmd), Dispatch::Shell(cmd.to_string()));
+    }
+
+    #[test]
+    fn expansions_inside_double_quotes_and_comments_need_a_shell() {
+        for cmd in [
+            r#"bspc node -d "$(bspc query -D -d next.local)" --follow"#,
+            r#"bspc node -d "`bspc query -D -d next`""#,
+            r#"bspc rule -a "a\"b""#,
+            "bspc node -f west # focus",
+        ] {
+            assert_eq!(classify(cmd), Dispatch::Shell(cmd.to_string()), "{cmd}");
+        }
+        // Inert in single quotes, and `#` inside a word is not a comment.
+        assert!(matches!(
+            classify("bspc rule -a '$x' a#b"),
+            Dispatch::InlineBspc(_)
+        ));
     }
 }

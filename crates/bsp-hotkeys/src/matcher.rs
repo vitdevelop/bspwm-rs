@@ -7,17 +7,16 @@
 //! itself, based on [`Outcome`], whether to forward an event to the
 //! focused client), the `timeout`/`alarm()`-driven auto-abort (a timer
 //! is `bsp-compositor`'s event loop's job — call [`Matcher::abort_chain`]
-//! when it fires), `status_fifo` reporting, and the configurable
-//! `abort_chord` "escape this chain" key (not implemented; every
-//! `abort_chain` call must come from the caller for now) are all left
-//! out. `hk->cycle` (a workaround for X11 key-repeat delivering
-//! duplicate presses for identical chains) is dropped too — a
-//! Wayland compositor controls repeat delivery itself and does not
-//! need it.
+//! when it fires) and `status_fifo` reporting are left out. The `abort_chord` is fixed to sxhkd's default, `Escape` with no
+//! modifiers (`ABORT_KEYSYM`), and handled inside [`Matcher::feed`].
+//! `hk->cycle` (command cycling, [`Cycle`]) is kept.
 
 use std::collections::HashSet;
 
+use xkbcommon::xkb::Keysym;
+
 use crate::binding::{Chord, Key, Modifier};
+use crate::config::LoadedHotkey;
 
 /// One step of live input, ready to match against parsed chords.
 ///
@@ -62,7 +61,23 @@ pub enum Outcome {
     },
 }
 
+/// Command cycling: hotkeys expanded from one chord and a `{}` command
+/// sequence share a chain, and each press fires the next of them.
+///
+/// bspwm: `src/types.h` `cycle_t`, made by `make_cycle()` in
+/// `process_hotkey()`. A hotkey fires when its `delay` is 0; every
+/// press then moves each sharer's `delay` down by one, wrapping to
+/// `period - 1` (`find_hotkey()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cycle {
+    /// Presses to skip before this hotkey fires.
+    pub delay: usize,
+    /// Number of hotkeys sharing the chain.
+    pub period: usize,
+}
+
 struct ChainState {
+    cycle: Option<Cycle>,
     chords: Vec<Chord>,
     /// Index into `chords` of the next chord this chain expects.
     /// bspwm: `chain_t.state`, a pointer into the chord linked list;
@@ -83,20 +98,50 @@ pub struct Matcher {
 }
 
 impl Matcher {
+    /// Whether any chord of any chain is bound to `key`.
+    fn binds_key(&self, key: Key) -> bool {
+        self.chains
+            .iter()
+            .any(|c| c.chords.iter().any(|ch| ch.key == Some(key)))
+    }
+
     /// Builds a matcher over `chains` (typically each one a
     /// [`crate::binding::parse_chain`] result); a chain's position in
     /// this `Vec` is the `index` [`Outcome::Fire`] reports back.
     #[must_use]
     pub fn new(chains: Vec<Vec<Chord>>) -> Self {
+        let cycles = vec![None; chains.len()];
+        Self::with_cycles(chains, cycles)
+    }
+
+    /// Like [`Matcher::new`], with each chain's optional [`Cycle`]
+    /// (missing trailing entries mean no cycle).
+    #[must_use]
+    pub fn with_cycles(chains: Vec<Vec<Chord>>, cycles: Vec<Option<Cycle>>) -> Self {
+        let mut cycles = cycles.into_iter();
         let chains = chains
             .into_iter()
-            .map(|chords| ChainState { chords, cursor: 0 })
+            .map(|chords| ChainState {
+                cycle: cycles.next().flatten(),
+                chords,
+                cursor: 0,
+            })
             .collect();
         Self {
             chains,
             chained: false,
             locked: false,
         }
+    }
+
+    /// Builds a matcher over `hotkeys`' chains and cycles; a hotkey's
+    /// position in the slice is the `index` [`Outcome::Fire`] reports.
+    #[must_use]
+    pub fn from_hotkeys(hotkeys: &[LoadedHotkey]) -> Self {
+        Self::with_cycles(
+            hotkeys.iter().map(|h| h.chords.clone()).collect(),
+            hotkeys.iter().map(|h| h.cycle).collect(),
+        )
     }
 
     /// Resets every chain to its head and leaves `chained`/`locked`
@@ -115,8 +160,16 @@ impl Matcher {
     /// Feeds one input event, advancing/resetting every chain's cursor
     /// and reporting the result.
     ///
+    /// While a chain is in progress, `Escape` (sxhkd's `abort_chord`)
+    /// aborts it and is swallowed, and a bare modifier press is
+    /// ignored ([`Outcome::Pass`]) unless some chord is bound to that
+    /// keysym: sxhkd only grabs chord keys, so it never sees modifiers.
+    ///
     /// bspwm: `src/types.c` `find_hotkey()`.
     pub fn feed(&mut self, event: &KeyEvent) -> Outcome {
+        if self.chained && is_modifier_key(event.key) && !self.binds_key(event.key) {
+            return Outcome::Pass;
+        }
         let mut num_active = 0usize;
         let mut num_locked = 0usize;
         let mut result = None;
@@ -142,6 +195,16 @@ impl Matcher {
                     num_locked += 1;
                 }
                 if cursor == tail {
+                    // `find_hotkey()`: every sharer of a cycle advances,
+                    // and the one whose delay is 0 fires.
+                    if let Some(cycle) = &mut self.chains[idx].cycle {
+                        let delay = cycle.delay;
+                        cycle.delay = if delay == 0 { cycle.period - 1 } else { delay - 1 };
+                        if delay == 0 {
+                            result = Some(idx);
+                        }
+                        continue;
+                    }
                     result = Some(idx);
                     break;
                 }
@@ -175,7 +238,7 @@ impl Matcher {
             } else {
                 Outcome::Pass
             }
-        } else if num_active == 0 {
+        } else if num_active == 0 || is_abort(event) {
             // bspwm: `abort_chain(); return find_hotkey(...);` — every
             // chain just reset to head, so this re-evaluates `event`
             // as if nothing had been in progress; terminates in at
@@ -188,11 +251,27 @@ impl Matcher {
             // because a chain was in progress), that hotkey fires
             // immediately on this same keypress, matching bspwm.
             self.abort_chain();
-            self.feed(event)
+            match self.feed(event) {
+                // The abort key itself is consumed, not forwarded.
+                Outcome::Pass if is_abort(event) => Outcome::Continue,
+                outcome => outcome,
+            }
         } else {
             Outcome::Continue
         }
     }
+}
+
+/// bspwm: `abort_chord`, `src/sxhkd.c` (`ABORT_KEYSYM`, no modifiers).
+fn is_abort(event: &KeyEvent) -> bool {
+    event.pressed && event.key == Key::Keysym(Keysym::Escape) && event.modifiers.is_empty()
+}
+
+/// Shift/Control/Alt/Meta/Super/Hyper, Caps/Shift Lock, `Mode_switch`
+/// and the ISO level/group shifts and locks.
+fn is_modifier_key(key: Key) -> bool {
+    let Key::Keysym(sym) = key else { return false };
+    matches!(sym.raw(), 0xffe1..=0xffee | 0xff7e | 0xfe01..=0xfe13)
 }
 
 fn same_event_type(chord: &Chord, event: &KeyEvent) -> bool {
@@ -343,6 +422,48 @@ mod tests {
         assert_eq!(m.feed(&press("h", &[])), Outcome::Fire { index: 0 });
         // Locked: fires again on `h` alone, no need to repeat `super + r`.
         assert_eq!(m.feed(&press("h", &[])), Outcome::Fire { index: 0 });
+    }
+
+    #[test]
+    fn escape_leaves_a_locked_chain_and_is_consumed() {
+        let chains = vec![parse_chain("super + r : h").unwrap()];
+        let mut m = Matcher::new(chains);
+        m.feed(&press("super + r", &[Modifier::Super]));
+        // Locked: an unrelated key is swallowed, the chain stays open.
+        assert_eq!(m.feed(&press("x", &[])), Outcome::Continue);
+        assert_eq!(m.feed(&press("Escape", &[])), Outcome::Continue);
+        // Left: unrelated keys reach the client again, `h` no longer fires.
+        assert_eq!(m.feed(&press("x", &[])), Outcome::Pass);
+        assert_eq!(m.feed(&press("h", &[])), Outcome::Pass);
+    }
+
+    #[test]
+    fn escape_aborts_a_plain_chain() {
+        let chains = vec![parse_chain("super + w ; h").unwrap()];
+        let mut m = Matcher::new(chains);
+        m.feed(&press("super + w", &[Modifier::Super]));
+        assert_eq!(m.feed(&press("Escape", &[])), Outcome::Continue);
+        assert_eq!(m.feed(&press("h", &[])), Outcome::Pass);
+    }
+
+    #[test]
+    fn a_bare_modifier_press_does_not_reset_a_chain() {
+        let chains = vec![parse_chain("super + r ; shift + h").unwrap()];
+        let mut m = Matcher::new(chains);
+        m.feed(&press("super + r", &[Modifier::Super]));
+        assert_eq!(m.feed(&press("Shift_L", &[])), Outcome::Pass);
+        assert_eq!(
+            m.feed(&press("shift + h", &[Modifier::Shift])),
+            Outcome::Fire { index: 0 }
+        );
+    }
+
+    #[test]
+    fn a_modifier_keysym_bound_in_a_chord_still_matches_in_a_chain() {
+        let chains = vec![parse_chain("super + r ; Shift_L").unwrap()];
+        let mut m = Matcher::new(chains);
+        m.feed(&press("super + r", &[Modifier::Super]));
+        assert_eq!(m.feed(&press("Shift_L", &[])), Outcome::Fire { index: 0 });
     }
 
     #[test]

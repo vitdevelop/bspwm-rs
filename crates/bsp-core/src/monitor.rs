@@ -191,10 +191,10 @@ impl Monitor {
         self.desktops[index].apply_single_monocle(settings.single_monocle);
         let m_rect = self.rectangle;
         let m_padding = Padding {
-            top: self.padding.top + self.struts.top,
-            right: self.padding.right + self.struts.right,
-            bottom: self.padding.bottom + self.struts.bottom,
-            left: self.padding.left + self.struts.left,
+            top: self.padding.top.saturating_add(self.struts.top),
+            right: self.padding.right.saturating_add(self.struts.right),
+            bottom: self.padding.bottom.saturating_add(self.struts.bottom),
+            left: self.padding.left.saturating_add(self.struts.left),
         };
         let d = &mut self.desktops[index];
 
@@ -203,23 +203,32 @@ impl Monitor {
         }
 
         let mut rect = m_rect;
-        rect.x += m_padding.left + d.padding.left;
-        rect.y += m_padding.top + d.padding.top;
-        rect.width -= m_padding.left + d.padding.left + d.padding.right + m_padding.right;
-        rect.height -= m_padding.top + d.padding.top + d.padding.bottom + m_padding.bottom;
+        let left = m_padding.left.saturating_add(d.padding.left);
+        let top = m_padding.top.saturating_add(d.padding.top);
+        rect.x = rect.x.saturating_add(left);
+        rect.y = rect.y.saturating_add(top);
+        rect.width = rect
+            .width
+            .saturating_sub(left)
+            .saturating_sub(d.padding.right.saturating_add(m_padding.right));
+        rect.height = rect
+            .height
+            .saturating_sub(top)
+            .saturating_sub(d.padding.bottom.saturating_add(m_padding.bottom));
 
         if d.layout == Layout::Monocle {
-            rect.x += settings.monocle_padding.left;
-            rect.y += settings.monocle_padding.top;
-            rect.width -= settings.monocle_padding.left + settings.monocle_padding.right;
-            rect.height -= settings.monocle_padding.top + settings.monocle_padding.bottom;
+            let mp = settings.monocle_padding;
+            rect.x = rect.x.saturating_add(mp.left);
+            rect.y = rect.y.saturating_add(mp.top);
+            rect.width = rect.width.saturating_sub(mp.left.saturating_add(mp.right));
+            rect.height = rect.height.saturating_sub(mp.top.saturating_add(mp.bottom));
         }
 
         if !settings.gapless_monocle || d.layout != Layout::Monocle {
-            rect.x += d.window_gap;
-            rect.y += d.window_gap;
-            rect.width -= d.window_gap;
-            rect.height -= d.window_gap;
+            rect.x = rect.x.saturating_add(d.window_gap);
+            rect.y = rect.y.saturating_add(d.window_gap);
+            rect.width = rect.width.saturating_sub(d.window_gap);
+            rect.height = rect.height.saturating_sub(d.window_gap);
         }
 
         let options = LayoutOptions {
@@ -253,35 +262,44 @@ pub fn adapt_geometry(
         if let Some(client) = tree.node(n).client.clone() {
             let mut fr = client.floating_rectangle;
 
-            let left_adjust = (rs.x - fr.x).max(0);
-            let top_adjust = (rs.y - fr.y).max(0);
-            let right_adjust = (fr.right() - rs.right()).max(0);
-            let bottom_adjust = (fr.bottom() - rs.bottom()).max(0);
-            fr.x += left_adjust;
-            fr.y += top_adjust;
-            fr.width -= left_adjust + right_adjust;
-            fr.height -= top_adjust + bottom_adjust;
+            let left_adjust = rs.x.saturating_sub(fr.x).max(0);
+            let top_adjust = rs.y.saturating_sub(fr.y).max(0);
+            let right_adjust = fr.right().saturating_sub(rs.right()).max(0);
+            let bottom_adjust = fr.bottom().saturating_sub(rs.bottom()).max(0);
+            fr.x = fr.x.saturating_add(left_adjust);
+            fr.y = fr.y.saturating_add(top_adjust);
+            fr.width = fr.width.saturating_sub(left_adjust.saturating_add(right_adjust));
+            fr.height = fr.height.saturating_sub(top_adjust.saturating_add(bottom_adjust));
 
-            let dx_s = fr.x - rs.x;
-            let dy_s = fr.y - rs.y;
+            let dx_s = fr.x.saturating_sub(rs.x);
+            let dy_s = fr.y.saturating_sub(rs.y);
 
-            let deno_x = rs.width - fr.width;
-            let deno_y = rs.height - fr.height;
+            let deno_x = rs.width.saturating_sub(fr.width);
+            let deno_y = rs.height.saturating_sub(fr.height);
+            // Widened to i64 so the product cannot overflow.
+            let scale = |s: i32, d: i32, deno: i32| -> i32 {
+                let v = s as i64 * d as i64 / deno as i64;
+                v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            };
             let dx_d = if deno_x == 0 {
                 0
             } else {
-                (dx_s * (rd.width - fr.width)) / deno_x
+                scale(dx_s, rd.width.saturating_sub(fr.width), deno_x)
             };
             let dy_d = if deno_y == 0 {
                 0
             } else {
-                (dy_s * (rd.height - fr.height)) / deno_y
+                scale(dy_s, rd.height.saturating_sub(fr.height), deno_y)
             };
 
-            fr.width += left_adjust + right_adjust;
-            fr.height += top_adjust + bottom_adjust;
-            fr.x = rd.x + dx_d - left_adjust;
-            fr.y = rd.y + dy_d - top_adjust;
+            fr.width = fr
+                .width
+                .saturating_add(left_adjust.saturating_add(right_adjust));
+            fr.height = fr
+                .height
+                .saturating_add(top_adjust.saturating_add(bottom_adjust));
+            fr.x = rd.x.saturating_add(dx_d).saturating_sub(left_adjust);
+            fr.y = rd.y.saturating_add(dy_d).saturating_sub(top_adjust);
 
             if let Some(client) = tree.node_mut(n).client.as_mut() {
                 client.floating_rectangle = fr;
@@ -487,5 +505,23 @@ mod tests {
         assert_eq!(fr.y, 44);
         assert_eq!(fr.width, 200);
         assert_eq!(fr.height, 100);
+    }
+
+    #[test]
+    fn adapt_geometry_does_not_overflow_on_huge_rectangles() {
+        let mut tree = crate::tree::Tree::new();
+        let mut client = crate::node::Client::new(crate::id::WindowId(1), 1);
+        client.state = crate::node::ClientState::Floating;
+        client.floating_rectangle = Rect::new(i32::MAX / 2, 0, 100, 100);
+        let n = tree.new_client_node(&settings(), client);
+        tree.insert_node(&settings(), n, None);
+
+        let root = tree.root;
+        adapt_geometry(
+            &mut tree,
+            root,
+            Rect::new(0, 0, i32::MAX, 1000),
+            Rect::new(0, 0, i32::MAX, 1000),
+        );
     }
 }
