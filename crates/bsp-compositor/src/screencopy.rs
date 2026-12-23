@@ -284,7 +284,7 @@ pub fn fulfill<Bd: Backend + 'static>(state: &mut State<Bd>) {
             output: &output,
             space: &state.space,
             wm: &state.wm,
-            cursor: data.overlay_cursor.then_some((&state.cursor_status, cursor_location)),
+            cursor: data.overlay_cursor.then_some(()).and_then(|()| crate::cursor_hide::cursor_to_draw(&state.cursor_hide, &state.cursor_status)).map(|status| (status, cursor_location)),
             window: None,
         };
         // Into a client dmabuf (rendered on the GPU), or through memory into shm.

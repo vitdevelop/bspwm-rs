@@ -9,6 +9,7 @@
 //! classifies the key, and `crate::udev_backend` acts on it.
 
 use smithay::backend::input::{
+    InputTime,
     Axis, AxisSource, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
     PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent,
 };
@@ -41,16 +42,20 @@ pub fn process_input_event<B: InputBackend, Bd: Backend + 'static>(
     // focused and shown.
     crate::shell::run_deferred_sync(state);
     crate::protocols::notify_activity(state);
+    crate::cursor_hide::on_input_event(state, &event);
     match event {
         InputEvent::Keyboard { event } => {
             let keycode = event.key_code();
             let key_state = event.state();
             let pressed = key_state == KeyState::Pressed;
             let serial = SERIAL_COUNTER.next_serial();
-            let time = Event::time_msec(&event);
+            let time = Event::time(&event);
             let Some(keyboard) = state.seat.get_keyboard() else {
                 return;
             };
+            let mut typed = false;
+            // A program typing through a virtual keyboard may have left its keymap.
+            crate::virtual_keyboard::restore_seat_keymap(state);
             keyboard.input::<(), _>(
                 state,
                 keycode,
@@ -58,13 +63,17 @@ pub fn process_input_event<B: InputBackend, Bd: Backend + 'static>(
                 serial,
                 time,
                 |data, mods, sym| {
+                    typed = pressed && !is_modifier_key(&sym);
                     if is_emergency_quit(mods, &sym, pressed) {
                         data.running = false;
+                        // Its release is withheld too (`route::Pairing::swallow`).
+                        data.hotkey_keys.swallow(sym.raw_code().raw());
                         return smithay::input::keyboard::FilterResult::Intercept(());
                     }
                     crate::hotkeys::filter(data, mods, sym, pressed)
                 },
             );
+            crate::cursor_hide::key_pressed(state, typed);
         }
         InputEvent::PointerMotionAbsolute { event } => {
             on_pointer_motion_absolute(state, event, output)
@@ -73,6 +82,11 @@ pub fn process_input_event<B: InputBackend, Bd: Backend + 'static>(
         InputEvent::PointerAxis { event } => on_pointer_axis(state, event),
         _ => {}
     }
+}
+
+/// Whether a key is a bare modifier (it does not hide the cursor).
+pub(crate) fn is_modifier_key(keysym: &KeysymHandle<'_>) -> bool {
+    keysym.raw_syms().iter().chain(std::iter::once(&keysym.modified_sym())).any(|s| crate::cursor_hide::is_modifier_keysym(s.raw()))
 }
 
 /// `Ctrl+Alt+Shift+Escape`: quits `bspwm-rs` unconditionally.
@@ -141,7 +155,7 @@ fn on_pointer_motion_absolute<B: InputBackend, Bd: Backend + 'static>(
     let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
     let serial = SERIAL_COUNTER.next_serial();
 
-    let under = crate::layers::surface_under(state, pos);
+    let under = crate::focus::pointer_focus(state, crate::layers::surface_under(state, pos));
     let pointer = state.pointer.clone();
     pointer.motion(
         state,
@@ -149,7 +163,7 @@ fn on_pointer_motion_absolute<B: InputBackend, Bd: Backend + 'static>(
         &MotionEvent {
             location: pos,
             serial,
-            time: event.time_msec(),
+            time: event.time(),
         },
     );
     pointer.frame(state);
@@ -161,26 +175,47 @@ pub(crate) fn on_pointer_button<B: InputBackend, Bd: Backend + 'static>(
     state: &mut State<Bd>,
     event: impl PointerButtonEvent<B>,
 ) {
+    // A virtual pointer may hold the same button: the seat sees a press or
+    // a release only when it changes whether anyone holds it.
+    let pressed = event.state() == smithay::backend::input::ButtonState::Pressed;
+    if !crate::cursor_hide::button(state, crate::cursor_hide::ButtonSource::Physical, event.button_code(), pressed) {
+        return;
+    }
     deliver_button(
         state,
         event.button_code(),
         wl_pointer::ButtonState::from(event.state()),
-        event.time_msec(),
+        event.time(),
     );
 }
 
 /// A pointer button changed state, from whatever source (a real device,
-/// or `zwlr_virtual_pointer_v1`): click-to-focus and pointer bindings
-/// first, then the focused client.
+/// or `zwlr_virtual_pointer_v1`): sxhkdrc `buttonN` bindings first
+/// (`crate::hotkeys::button`), then click-to-focus and pointer bindings,
+/// then the focused client.
 pub(crate) fn deliver_button<Bd: Backend + 'static>(
     state: &mut State<Bd>,
     button: u32,
     button_state: wl_pointer::ButtonState,
-    time: u32,
+    time: InputTime,
 ) {
     let serial = SERIAL_COUNTER.next_serial();
     let locked = state.protocols.session_lock.locked;
     tracing::debug!(button, ?button_state, layer = ?state.pointer.current_focus().and_then(|s| crate::layers::namespace_of(state, &s)), "pointer button");
+
+    // An sxhkdrc binding took the button: neither the pointer actions nor
+    // the client see the press, nor (whatever happens meanwhile) its
+    // release. The release is not handed to a drag grab either: the grab
+    // never saw the press.
+    let hotkey_press = button_state == wl_pointer::ButtonState::Pressed;
+    if crate::hotkeys::button(state, button, hotkey_press) == bsp_hotkeys::route::Route::Swallow {
+        if hotkey_press {
+            state.swallowed_buttons.insert(button);
+        } else {
+            state.swallowed_buttons.remove(&button);
+        }
+        return;
+    }
 
     // `crate::pointer_action::on_button_press` covers both click-to-focus
     // and `pointer_modifier`-held drag bindings, and decides whether
@@ -190,7 +225,7 @@ pub(crate) fn deliver_button<Bd: Backend + 'static>(
     let pressed = button_state == wl_pointer::ButtonState::Pressed && !locked;
     if pressed {
         let hit = state.pointer.current_focus();
-        crate::shell::dismiss_grabbed_popups(state, hit.as_ref());
+        crate::shell::dismiss_grabbed_popups(state, hit.as_deref());
     }
     let on_layer = pressed
         && state
@@ -227,19 +262,52 @@ pub(crate) fn on_pointer_axis<B: InputBackend, Bd: Backend + 'static>(
     state: &mut State<Bd>,
     event: impl PointerAxisEvent<B>,
 ) {
-    let horizontal = event
-        .amount(Axis::Horizontal)
-        .unwrap_or_else(|| event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0);
-    let vertical = event
-        .amount(Axis::Vertical)
-        .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0);
+    // `bspc input DEVICE --scroll-factor F`, looked up by the device's
+    // `Device::id()` (libinput's sysname) only when one is set anywhere;
+    // the device's leftover fraction of a v120 step carries over.
+    let key = state
+        .adapter
+        .hw
+        .input
+        .has_scroll_factor()
+        .then(|| smithay::backend::input::Device::id(&Event::device(&event)));
+    let mut amounts = |axis: Axis| {
+        let value = event
+            .amount(axis)
+            .unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0);
+        let v120 = event.amount_v120(axis);
+        match &key {
+            Some(key) => state.adapter.hw.input.scale_axis(key, axis == Axis::Vertical, value, v120),
+            None => (value, v120),
+        }
+    };
+    let (horizontal, horizontal_v120) = amounts(Axis::Horizontal);
+    let (vertical, vertical_v120) = amounts(Axis::Vertical);
+    // Wheel notches bound in sxhkdrc (`button4`..`button7`) do not scroll.
+    let (keep_horizontal, keep_vertical) = crate::hotkeys::wheel(
+        state,
+        event.source(),
+        event.amount_v120(Axis::Horizontal),
+        event.amount_v120(Axis::Vertical),
+    );
+    let horizontal = if keep_horizontal { horizontal } else { 0.0 };
+    let vertical = if keep_vertical { vertical } else { 0.0 };
+    let finger = event.source() == AxisSource::Finger;
+    let stop_horizontal = keep_horizontal && finger && event.amount(Axis::Horizontal) == Some(0.0);
+    let stop_vertical = keep_vertical && finger && event.amount(Axis::Vertical) == Some(0.0);
+    // `wl_pointer.axis_source` (and a frame) must come with an axis event or
+    // a stop: a wheel binding that took the only axis there was leaves
+    // nothing to send.
+    if !axis_frame_carries(horizontal, vertical, stop_horizontal, stop_vertical) {
+        return;
+    }
 
-    let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
+    let mut frame = AxisFrame::new(event.time()).source(event.source());
     if horizontal != 0.0 {
         frame = frame
             .relative_direction(Axis::Horizontal, event.relative_direction(Axis::Horizontal))
             .value(Axis::Horizontal, horizontal);
-        if let Some(discrete) = event.amount_v120(Axis::Horizontal) {
+        if let Some(discrete) = horizontal_v120 {
             frame = frame.v120(Axis::Horizontal, discrete as i32);
         }
     }
@@ -247,21 +315,27 @@ pub(crate) fn on_pointer_axis<B: InputBackend, Bd: Backend + 'static>(
         frame = frame
             .relative_direction(Axis::Vertical, event.relative_direction(Axis::Vertical))
             .value(Axis::Vertical, vertical);
-        if let Some(discrete) = event.amount_v120(Axis::Vertical) {
+        if let Some(discrete) = vertical_v120 {
             frame = frame.v120(Axis::Vertical, discrete as i32);
         }
     }
-    if event.source() == AxisSource::Finger {
-        if event.amount(Axis::Horizontal) == Some(0.0) {
-            frame = frame.stop(Axis::Horizontal);
-        }
-        if event.amount(Axis::Vertical) == Some(0.0) {
-            frame = frame.stop(Axis::Vertical);
-        }
+    if stop_horizontal {
+        frame = frame.stop(Axis::Horizontal);
+    }
+    if stop_vertical {
+        frame = frame.stop(Axis::Vertical);
     }
     let pointer = state.pointer.clone();
     pointer.axis(state, frame);
     pointer.frame(state);
+}
+
+/// Whether an axis frame has anything to send: a non-zero value on a kept
+/// axis (a v120 step is only ever sent with its axis's value), or a stop.
+/// A frame with only its `axis_source` would break `wl_pointer`'s rule that
+/// a source comes with an axis event.
+fn axis_frame_carries(horizontal: f64, vertical: f64, stop_horizontal: bool, stop_vertical: bool) -> bool {
+    horizontal != 0.0 || vertical != 0.0 || stop_horizontal || stop_vertical
 }
 
 /// Makes the seat's keyboard focus follow `bsp-core`'s focus after a
@@ -341,10 +415,10 @@ fn exclusive_layer_has_keyboard<Bd: Backend + 'static>(state: &State<Bd>, curren
 pub(crate) fn pointer_motion_to<Bd: Backend + 'static>(
     state: &mut State<Bd>,
     location: smithay::utils::Point<f64, smithay::utils::Logical>,
-    time: u32,
+    time: InputTime,
 ) {
     let serial = SERIAL_COUNTER.next_serial();
-    let under = crate::layers::surface_under(state, location);
+    let under = crate::focus::pointer_focus(state, crate::layers::surface_under(state, location));
     tracing::trace!(?location, has_surface = under.is_some(), "pointer_motion_to");
     let pointer = state.pointer.clone();
     pointer.motion(state, under, &MotionEvent { location, serial, time });
@@ -436,7 +510,7 @@ pub(crate) fn warp_pointer_for_focus<Bd: Backend + 'static>(state: &mut State<Bd
         }
     }
     if let Some(r) = target {
-        pointer_motion_to(state, ((r.x + r.width / 2) as f64, (r.y + r.height / 2) as f64).into(), 0);
+        pointer_motion_to(state, ((r.x + r.width / 2) as f64, (r.y + r.height / 2) as f64).into(), InputTime::from_millis(0));
     }
 }
 
@@ -447,7 +521,7 @@ pub(crate) fn warp_pointer_for_focus<Bd: Backend + 'static>(state: &mut State<Bd
 pub(crate) fn refresh_pointer_focus<Bd: Backend + 'static>(state: &mut State<Bd>) {
     debug_assert!(!crate::pointer_action::in_grab_callback(), "reading the pointer's focus inside a grab callback deadlocks");
     let pointer = state.pointer.clone();
-    let focus = pointer.current_focus();
+    let focus = pointer.current_focus().map(smithay::reexports::wayland_server::protocol::wl_surface::WlSurface::from);
     let location = pointer.current_location();
     let under = crate::layers::surface_under(state, location).map(|(surface, _)| surface);
     // Also when nothing had the pointer and a surface appeared under it (an X11
@@ -457,7 +531,7 @@ pub(crate) fn refresh_pointer_focus<Bd: Backend + 'static>(state: &mut State<Bd>
     }
     tracing::debug!("the pointer's surface is no longer under it; retargeting");
     state.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
-    pointer_motion_to(state, location, 0);
+    pointer_motion_to(state, location, InputTime::from_millis(0));
 }
 
 /// The point of some output nearest to `p` (`p` itself if it is on one), so the
@@ -643,7 +717,18 @@ pub fn focus_node<Bd: Backend + 'static>(state: &mut State<Bd>, mi: usize, di: u
 
 #[cfg(test)]
 mod tests {
-    use super::vt_for_keysym;
+    use super::{axis_frame_carries, vt_for_keysym};
+
+    #[test]
+    fn an_axis_frame_needs_a_value_or_a_stop() {
+        // A wheel binding took the only axis: nothing to send.
+        assert!(!axis_frame_carries(0.0, 0.0, false, false));
+        assert!(axis_frame_carries(0.0, 15.0, false, false));
+        assert!(axis_frame_carries(-7.5, 0.0, false, false));
+        // A finger lifted: the stop alone is a frame.
+        assert!(axis_frame_carries(0.0, 0.0, false, true));
+        assert!(axis_frame_carries(0.0, 0.0, true, false));
+    }
 
     #[test]
     fn function_keys_map_to_vts() {

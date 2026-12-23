@@ -5,11 +5,11 @@
 //! window_probe [--title T] [--color RRGGBB] [--inhibit-idle]
 //!              [--inhibit-shortcuts] [--viewport] [--cursor SHAPE]
 //!              [--activate-self-after SECS] [--vkbd] [--decoration]
-//!              [--fractional] [--single-pixel] [--lock-pointer] [--lock SECS]
+//!              [--fractional] [--single-pixel] [--lock-pointer] [--lock SECS] [--relock]
 //!              [--presentation] [--tearing] [--text-input] [--exit-after SECS]
 //!              [--modal] [--alpha PERCENT] [--fifo] [--commit-timing] [--tag T]
 //!              [--icon NAME] [--icon-buffer] [--bell] [--export] [--drag] [--gestures] [--tablet]
-//!              [--submenu]
+//!              [--submenu] [--warp X Y]
 //! ```
 //!
 //! It maps a toplevel showing a solid colour (a 64×64 shm buffer, scaled to
@@ -22,14 +22,16 @@
 //! window after a delay — used to test focus stealing from a *background*
 //! window. `--vkbd` creates a `zwp_virtual_keyboard_v1` (re-uploading the
 //! seat's own keymap) and types the `A` key through it; the window prints
-//! `key N pressed|released` for every key it receives. `--decoration` requests
+//! `key N pressed|released` for every key it receives and `modifiers DEPRESSED
+//! LATCHED LOCKED GROUP` for every modifier change. `--decoration` requests
 //! `xdg_decoration` and prints the mode it is given; `--fractional` prints the
 //! `wp_fractional_scale` preferred scale; `--single-pixel` shows the colour
 //! through a `wp_single_pixel_buffer` instead of an shm buffer; `--lock-pointer`
 //! locks the pointer on enter and prints `relative motion`. `--lock SECS`
 //! locks the session with `ext_session_lock_v1` (a solid purple lock surface
 //! per output, each printed as `lock surface ID`), holds it for `SECS`
-//! seconds, then unlocks. `--presentation`
+//! seconds, then unlocks; with `--relock` it asks for another lock in the same
+//! message and gives that one up before it is confirmed. `--presentation`
 //! asks `wp_presentation` for feedback on its first frame and prints
 //! `presented seq=… refresh=… ns`. `--tearing` sets
 //! `wp_tearing_control` async; `--text-input` enables a `zwp_text_input_v3`
@@ -49,7 +51,10 @@
 //! opens a 300×200 menu popup below the window's top-right corner (growing
 //! left, like a browser's settings menu), then a 250×150 submenu off the
 //! menu's right side that may flip left, and prints each
-//! `popup NAME at X,Y WxH` (relative to its parent).
+//! `popup NAME at X,Y WxH` (relative to its parent). `--warp X Y` asks
+//! `wp_pointer_warp_v1` to move the pointer to surface-local `X`,`Y` on the
+//! first pointer enter (with that enter's serial); the `pointer motion` line
+//! that follows shows whether it was honoured.
 
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -99,6 +104,9 @@ struct App {
     shortcuts: Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     cursor_shape: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    pointer_warp: Option<wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1>,
+    warp: Option<(f64, f64)>,
+    warped: bool,
     activation: Option<xdg_activation_v1::XdgActivationV1>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard_serial: Option<u32>,
@@ -159,6 +167,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
             "zwp_keyboard_shortcuts_inhibit_manager_v1" => app.shortcuts = Some(registry.bind(name, 1, qh, ())),
             "wp_viewporter" => app.viewporter = Some(registry.bind(name, 1, qh, ())),
             "wp_cursor_shape_manager_v1" => app.cursor_shape = Some(registry.bind(name, 1, qh, ())),
+            "wp_pointer_warp_v1" => app.pointer_warp = Some(registry.bind(name, 1, qh, ())),
             "xdg_activation_v1" => app.activation = Some(registry.bind(name, 1, qh, ())),
             "wp_tearing_control_manager_v1" => app.tearing = Some(registry.bind(name, 1, qh, ())),
             "zwp_text_input_manager_v3" => app.text_input = Some(registry.bind(name, 1, qh, ())),
@@ -207,6 +216,7 @@ ignore_events!(
     wp_viewporter::WpViewporter,
     wp_viewport::WpViewport,
     wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+    wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1,
     wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
     xdg_activation_v1::XdgActivationV1,
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
@@ -553,6 +563,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 let what = if matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed)) { "pressed" } else { "released" };
                 println!("key {key} {what}");
             }
+            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+                println!("modifiers {mods_depressed} {mods_latched} {mods_locked} {group}");
+            }
             _ => {}
         }
     }
@@ -585,6 +598,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         }
         if let wl_pointer::Event::Enter { serial, .. } = event {
             println!("pointer enter");
+            if let (Some((x, y)), Some(warp), Some(surface), false) = (app.warp, app.pointer_warp.clone(), app.surface.clone(), app.warped) {
+                warp.warp_pointer(&surface, pointer, x, y, serial);
+                app.warped = true;
+                println!("pointer warp requested to {x:.0},{y:.0}");
+            }
             if app.lock_pointer && !app.locked {
                 if let (Some(constraints), Some(surface), Some(relative)) = (app.constraints.clone(), app.surface.clone(), app.relative.clone()) {
                     let _ = constraints.lock_pointer(&surface, pointer, None, zwp_pointer_constraints_v1::Lifetime::Persistent, qh, ());
@@ -644,6 +662,7 @@ fn main() {
     let mut activate_after: Option<u64> = None;
     let mut vkbd = false;
     let mut lock_secs: Option<u64> = None;
+    let mut relock = false;
     let mut want_presentation = false;
     let (mut want_tearing, mut want_text_input) = (false, false);
     let (mut want_decoration, mut want_fractional, mut want_single_pixel, mut want_lock) = (false, false, false, false);
@@ -653,6 +672,7 @@ fn main() {
     let mut want_submenu = false;
     let mut want_fullscreen = false;
     let (mut alpha, mut tag, mut icon): (Option<u32>, Option<String>, Option<String>) = (None, None, None);
+    let mut warp: Option<(f64, f64)> = None;
     START.with(|_| ());
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -668,6 +688,7 @@ fn main() {
             "--text-input" => want_text_input = true,
             "--presentation" => want_presentation = true,
             "--lock" => lock_secs = args.next().and_then(|v| v.parse().ok()),
+            "--relock" => relock = true,
             "--decoration" => want_decoration = true,
             "--fractional" => want_fractional = true,
             "--single-pixel" => want_single_pixel = true,
@@ -687,6 +708,11 @@ fn main() {
             "--gestures" => want_gestures = true,
             "--tablet" => want_tablet = true,
             "--submenu" => want_submenu = true,
+            "--warp" => {
+                let x = args.next().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+                let y = args.next().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+                warp = Some((x, y));
+            }
             other => {
                 eprintln!("unknown option {other}");
                 std::process::exit(2);
@@ -704,7 +730,7 @@ fn main() {
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
     let _registry = conn.display().get_registry(&qh, ());
-    let mut app = App { want_viewport: viewport, cursor, lock_pointer: want_lock, want_drag, ..Default::default() };
+    let mut app = App { want_viewport: viewport, cursor, lock_pointer: want_lock, want_drag, warp, ..Default::default() };
     if queue.roundtrip(&mut app).is_err() || queue.roundtrip(&mut app).is_err() {
         eprintln!("roundtrip failed");
         std::process::exit(1);
@@ -1023,6 +1049,14 @@ fn main() {
                 lock.unlock_and_destroy();
                 println!("unlocked");
                 lock_object = None;
+                if let (true, Some(manager)) = (relock, &app.lock_manager) {
+                    // In the same message as the unlock; given up a moment later.
+                    let second = manager.lock(&qh, ());
+                    let _ = queue.flush();
+                    std::thread::sleep(Duration::from_millis(300));
+                    second.destroy();
+                    println!("second lock given up");
+                }
             }
         }
         if let Some(secs) = exit_after {

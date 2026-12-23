@@ -9,9 +9,13 @@
 //! makes, applied by `crate::ipc::apply_hardware_now`.
 //!
 //! Supported: mode (including custom modes that match a real one), position,
-//! scale, and switching a virtual (`HEADLESS-N`) output off, which removes it.
+//! scale, transform, adaptive sync (variable refresh rate, version 4: the
+//! `bspc output --vrr` of a DRM output whose connector is `vrr_capable`), and
+//! switching a virtual (`HEADLESS-N`) output off, which removes it.
 //! Not supported, and reported as a failed configuration: turning a real
-//! output off, transforms other than `normal`, adaptive sync.
+//! output off, adaptive sync on an output that cannot do it. A configuration
+//! the backend refuses part-way through applying (a mode switch, adaptive
+//! sync) is undone for the outputs it names before `failed` is sent.
 //!
 //! Heads are diffed after every event-loop turn ([`sync`]).
 
@@ -25,7 +29,7 @@ use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHand
 use wayland_protocols_wlr::output_management::v1::server::{
     zwlr_output_configuration_head_v1::{self, ZwlrOutputConfigurationHeadV1},
     zwlr_output_configuration_v1::{self, ZwlrOutputConfigurationV1},
-    zwlr_output_head_v1::ZwlrOutputHeadV1,
+    zwlr_output_head_v1::{AdaptiveSyncState, ZwlrOutputHeadV1},
     zwlr_output_manager_v1::{self, ZwlrOutputManagerV1},
     zwlr_output_mode_v1::ZwlrOutputModeV1,
 };
@@ -49,6 +53,7 @@ struct Change {
     position: Option<(i32, i32)>,
     scale: Option<f64>,
     transform: Option<bsp_ipc::command::OutputTransform>,
+    adaptive_sync: Option<bool>,
 }
 
 /// User data of a configuration object.
@@ -142,7 +147,18 @@ fn make_head<Bd: Backend + 'static>(
     head.position(hw.position.0, hw.position.1);
     head.transform(wl_transform_of(hw.transform));
     head.scale(hw.scale);
+    if version >= 4 {
+        head.adaptive_sync(adaptive_sync_of(hw.vrr));
+    }
     entry.heads.insert(hw.name.clone(), HeadEntry { head, modes, last: hw.clone() });
+}
+
+fn adaptive_sync_of(vrr: bool) -> AdaptiveSyncState {
+    if vrr {
+        AdaptiveSyncState::Enabled
+    } else {
+        AdaptiveSyncState::Disabled
+    }
 }
 
 fn wl_transform_of(t: bsp_ipc::command::OutputTransform) -> wl_output::Transform {
@@ -227,6 +243,10 @@ pub fn sync<Bd: Backend + 'static>(state: &mut State<Bd>) {
                     }
                     if head.last.scale != hw.scale {
                         head.head.scale(hw.scale);
+                        entry_changed = true;
+                    }
+                    if head.last.vrr != hw.vrr && head.head.version() >= 4 {
+                        head.head.adaptive_sync(adaptive_sync_of(hw.vrr));
                         entry_changed = true;
                     }
                     head.last = hw.clone();
@@ -370,6 +390,12 @@ fn evaluate<Bd: Backend + 'static>(state: &mut State<Bd>, config: &Config, apply
                 actions.push((name.clone(), OutputAction::SetScale(scale)));
             }
         }
+        // After the mode: variable refresh rate is tested against the new one.
+        if let Some(on) = change.adaptive_sync {
+            if on != hw.vrr {
+                actions.push((name.clone(), OutputAction::SetVrr(on)));
+            }
+        }
     }
     actions.extend(removals);
     // All or nothing: a rejected action must not leave the earlier ones in
@@ -378,6 +404,27 @@ fn evaluate<Bd: Backend + 'static>(state: &mut State<Bd>, config: &Config, apply
         state.adapter.hw.set_outputs(&actions)
     } else {
         state.adapter.hw.check_outputs(&actions)
+    }
+}
+
+/// A configuration failed part-way through being applied (a mode switch went
+/// through, then the driver refused adaptive sync, or the mode switch itself
+/// failed after a transform): puts every output it names back to how `before`
+/// had it (`HwModel::restore_actions`), so `failed` leaves the outputs as they
+/// were. A virtual output it removed stays removed.
+fn restore<Bd: Backend + 'static>(state: &mut State<Bd>, before: &[HwOutput], config: &Config) {
+    let names: Vec<String> = config.heads.iter().map(|(name, _, _)| name.clone()).collect();
+    let actions = state.adapter.hw.restore_actions(before, &names);
+    if actions.is_empty() {
+        return;
+    }
+    tracing::debug!(changes = actions.len(), "undoing what the failed output configuration applied");
+    if let Err(msg) = state.adapter.hw.set_outputs(&actions) {
+        tracing::warn!("the outputs could not be put back after a failed configuration: {}", msg.trim());
+        return;
+    }
+    if let Err(msg) = crate::ipc::apply_hardware_now(state) {
+        tracing::warn!("the outputs could not all be put back after a failed configuration: {}", msg.trim());
     }
 }
 
@@ -433,11 +480,13 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrOutputConfigurationV1, ConfigData, Stat
                     resource.cancelled();
                     return;
                 }
+                let before = state.adapter.hw.outputs.clone();
                 match evaluate(state, &snapshot, applying) {
                     Ok(()) if applying => match crate::ipc::apply_hardware_now(state) {
                         Ok(()) => resource.succeeded(),
                         Err(msg) => {
                             tracing::debug!("output configuration failed while applying: {}", msg.trim());
+                            restore(state, &before, &snapshot);
                             resource.failed();
                         }
                     },
@@ -458,7 +507,7 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrOutputConfigurationHeadV1, ConfigHeadDa
     fn request(
         _state: &mut State<Bd>,
         _client: &Client,
-        _resource: &ZwlrOutputConfigurationHeadV1,
+        resource: &ZwlrOutputConfigurationHeadV1,
         request: zwlr_output_configuration_head_v1::Request,
         data: &ConfigHeadData,
         _dh: &DisplayHandle,
@@ -493,6 +542,14 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrOutputConfigurationHeadV1, ConfigHeadDa
             Request::SetPosition { x, y } => change.position = Some((x, y)),
             Request::SetTransform { transform: WEnum::Value(t) } => change.transform = transform_of_wl(t),
             Request::SetScale { scale } => change.scale = Some(scale),
+            Request::SetAdaptiveSync { state } => match state {
+                WEnum::Value(AdaptiveSyncState::Enabled) => change.adaptive_sync = Some(true),
+                WEnum::Value(AdaptiveSyncState::Disabled) => change.adaptive_sync = Some(false),
+                _ => resource.post_error(
+                    zwlr_output_configuration_head_v1::Error::InvalidAdaptiveSyncState,
+                    "invalid adaptive sync state",
+                ),
+            },
             _ => {}
         }
     }

@@ -22,7 +22,23 @@
 //!   can see (expected: none) next to what the normal connection sees;
 //! - `protocol_probe vrel DX DY` — a relative virtual-pointer motion;
 //! - `protocol_probe idle MS` — asks for an idle notification after `MS`
-//!   milliseconds without input and prints `idled`/`resumed` until killed.
+//!   milliseconds without input and prints `idled`/`resumed` until killed;
+//! - `protocol_probe ext-clipboard` — binds `ext_data_control_manager_v1` and
+//!   prints the clipboard and primary selection offers with their mime types;
+//! - `protocol_probe drm-lease [SECS]` — binds every `wp_drm_lease_device_v1` and
+//!   prints the connectors offered for lease (name, description, id); with SECS
+//!   it leases the first one for that long and prints `lease granted` and
+//!   `lease finished`;
+//! - `protocol_probe vtype [MASK]` — types one key through a
+//!   `zwp_virtual_keyboard_v1` with a one-key keymap of its own, as `wtype`
+//!   does, holding the modifiers `MASK` (default none);
+//! - `protocol_probe im SECS [eat-shift]` — acts as an input method for `SECS`
+//!   seconds: grabs the keyboard (`zwp_input_method_v2`) and sends every key
+//!   and modifier change back through a virtual keyboard with the seat's
+//!   keymap; with `eat-shift` it keeps the left Shift key itself (as one that
+//!   switches languages with it does) and sends only the modifier change;
+//! - `protocol_probe lock-abandon N` — asks for `N` session locks in one go,
+//!   destroying each before it is confirmed.
 //!
 //! Run against a compositor with `WAYLAND_DISPLAY` set as usual.
 
@@ -37,6 +53,13 @@ use wayland_protocols::wp::security_context::v1::client::{wp_security_context_ma
 use wayland_protocols_wlr::output_power_management::v1::client::{zwlr_output_power_manager_v1, zwlr_output_power_v1};
 use wayland_protocols_wlr::gamma_control::v1::client::{zwlr_gamma_control_manager_v1, zwlr_gamma_control_v1};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1};
+use wayland_protocols::ext::data_control::v1::client::{ext_data_control_device_v1, ext_data_control_manager_v1, ext_data_control_offer_v1};
+use wayland_protocols::wp::drm_lease::v1::client::{
+    wp_drm_lease_connector_v1, wp_drm_lease_device_v1, wp_drm_lease_request_v1, wp_drm_lease_v1,
+};
+use wayland_protocols::ext::session_lock::v1::client::{ext_session_lock_manager_v1, ext_session_lock_v1};
+use wayland_protocols_misc::zwp_input_method_v2::client::{zwp_input_method_keyboard_grab_v2, zwp_input_method_manager_v2, zwp_input_method_v2};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1};
 
 #[derive(Default)]
 struct Probe {
@@ -59,6 +82,17 @@ struct Probe {
     security_manager: Option<wp_security_context_manager_v1::WpSecurityContextManagerV1>,
     gamma_manager: Option<zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1>,
     vp_manager: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
+    ext_data_control: Option<ext_data_control_manager_v1::ExtDataControlManagerV1>,
+    lease_devices: Vec<wp_drm_lease_device_v1::WpDrmLeaseDeviceV1>,
+    /// Offered for lease, with the device each belongs to.
+    lease_connectors: Vec<(wp_drm_lease_device_v1::WpDrmLeaseDeviceV1, wp_drm_lease_connector_v1::WpDrmLeaseConnectorV1)>,
+    vk_manager: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    im_manager: Option<zwp_input_method_manager_v2::ZwpInputMethodManagerV2>,
+    lock_manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
+    /// `im`: where the grabbed keys go back to.
+    vk: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
+    /// `im eat-shift`.
+    eat_shift: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
@@ -90,6 +124,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "zwlr_gamma_control_manager_v1" => {
                     state.gamma_manager = Some(registry.bind(name, 1, qh, ()));
                 }
+                "ext_data_control_manager_v1" => {
+                    state.ext_data_control = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_drm_lease_device_v1" => {
+                    state.lease_devices.push(registry.bind(name, 1, qh, ()));
+                }
+                "zwp_virtual_keyboard_manager_v1" => state.vk_manager = Some(registry.bind(name, 1, qh, ())),
+                "zwp_input_method_manager_v2" => state.im_manager = Some(registry.bind(name, 1, qh, ())),
+                "ext_session_lock_manager_v1" => state.lock_manager = Some(registry.bind(name, 1, qh, ())),
                 "zwlr_virtual_pointer_manager_v1" => {
                     state.vp_manager = Some(registry.bind(name, version.min(2), qh, ()));
                 }
@@ -123,6 +166,7 @@ macro_rules! ignore_events {
     )*};
 }
 ignore_events!(
+    ext_data_control_manager_v1::ExtDataControlManagerV1,
     zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1,
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
@@ -315,6 +359,138 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for Probe {
         state.xdg_events.push(line);
     }
 }
+
+impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for Probe {
+    fn event(state: &mut Self, _: &ext_data_control_device_v1::ExtDataControlDeviceV1, event: ext_data_control_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_client::Proxy;
+        let line = match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => format!("data offer {}", id.id().protocol_id()),
+            ext_data_control_device_v1::Event::Selection { id } => {
+                format!("clipboard: {}", id.map_or("empty".to_string(), |o| format!("offer {}", o.id().protocol_id())))
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                format!("primary: {}", id.map_or("empty".to_string(), |o| format!("offer {}", o.id().protocol_id())))
+            }
+            ext_data_control_device_v1::Event::Finished => "data control device finished".to_string(),
+            _ => return,
+        };
+        state.log.push(line);
+    }
+
+    wayland_client::event_created_child!(Probe, ext_data_control_device_v1::ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ext_data_control_offer_v1::ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ext_data_control_offer_v1::ExtDataControlOfferV1, ()> for Probe {
+    fn event(state: &mut Self, offer: &ext_data_control_offer_v1::ExtDataControlOfferV1, event: ext_data_control_offer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_client::Proxy;
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.log.push(format!("offer {}: {mime_type}", offer.id().protocol_id()));
+        }
+    }
+}
+
+impl Dispatch<wp_drm_lease_device_v1::WpDrmLeaseDeviceV1, ()> for Probe {
+    fn event(state: &mut Self, device: &wp_drm_lease_device_v1::WpDrmLeaseDeviceV1, event: wp_drm_lease_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_client::Proxy;
+        let id = device.id().protocol_id();
+        let line = match event {
+            wp_drm_lease_device_v1::Event::DrmFd { .. } => format!("lease device {id}: drm_fd received"),
+            wp_drm_lease_device_v1::Event::Connector { id: connector } => {
+                state.lease_connectors.push((device.clone(), connector.clone()));
+                format!("lease device {id}: connector {}", connector.id().protocol_id())
+            }
+            wp_drm_lease_device_v1::Event::Done => format!("lease device {id}: done"),
+            wp_drm_lease_device_v1::Event::Released => format!("lease device {id}: released"),
+            _ => return,
+        };
+        state.log.push(line);
+    }
+
+    wayland_client::event_created_child!(Probe, wp_drm_lease_device_v1::WpDrmLeaseDeviceV1, [
+        wp_drm_lease_device_v1::EVT_CONNECTOR_OPCODE => (wp_drm_lease_connector_v1::WpDrmLeaseConnectorV1, ()),
+    ]);
+}
+
+impl Dispatch<wp_drm_lease_request_v1::WpDrmLeaseRequestV1, ()> for Probe {
+    fn event(_: &mut Self, _: &wp_drm_lease_request_v1::WpDrmLeaseRequestV1, _: wp_drm_lease_request_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<wp_drm_lease_v1::WpDrmLeaseV1, ()> for Probe {
+    fn event(_: &mut Self, _: &wp_drm_lease_v1::WpDrmLeaseV1, event: wp_drm_lease_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wp_drm_lease_v1::Event::LeaseFd { .. } => println!("lease granted"),
+            wp_drm_lease_v1::Event::Finished => println!("lease finished"),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_drm_lease_connector_v1::WpDrmLeaseConnectorV1, ()> for Probe {
+    fn event(state: &mut Self, connector: &wp_drm_lease_connector_v1::WpDrmLeaseConnectorV1, event: wp_drm_lease_connector_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_client::Proxy;
+        let id = connector.id().protocol_id();
+        let line = match event {
+            wp_drm_lease_connector_v1::Event::Name { name } => format!("connector {id}: name {name}"),
+            wp_drm_lease_connector_v1::Event::Description { description } => format!("connector {id}: description {description}"),
+            wp_drm_lease_connector_v1::Event::ConnectorId { connector_id } => format!("connector {id}: connector_id {connector_id}"),
+            wp_drm_lease_connector_v1::Event::Done => format!("connector {id}: done"),
+            wp_drm_lease_connector_v1::Event::Withdrawn => format!("connector {id}: withdrawn"),
+            _ => return,
+        };
+        state.log.push(line);
+    }
+}
+
+wayland_client::delegate_noop!(Probe: ignore zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
+wayland_client::delegate_noop!(Probe: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
+wayland_client::delegate_noop!(Probe: ignore zwp_input_method_manager_v2::ZwpInputMethodManagerV2);
+wayland_client::delegate_noop!(Probe: ignore zwp_input_method_v2::ZwpInputMethodV2);
+wayland_client::delegate_noop!(Probe: ignore ext_session_lock_manager_v1::ExtSessionLockManagerV1);
+wayland_client::delegate_noop!(Probe: ignore ext_session_lock_v1::ExtSessionLockV1);
+
+impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
+        event: zwp_input_method_keyboard_grab_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use std::os::fd::AsFd;
+        use zwp_input_method_keyboard_grab_v2::Event;
+        let Some(vk) = &state.vk else { return };
+        match event {
+            Event::Keymap { format, fd, size } => {
+                println!("im: keymap ({size} bytes)");
+                vk.keymap(format.into(), fd.as_fd(), size);
+            }
+            Event::Key { time, key, state: key_state, .. } => {
+                println!("im: key {key} {key_state:?}");
+                if !(state.eat_shift && key == 42) {
+                    vk.key(time, key, key_state.into());
+                }
+            }
+            Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+                println!("im: modifiers {mods_depressed} {mods_latched} {mods_locked} {group}");
+                vk.modifiers(mods_depressed, mods_latched, mods_locked, group);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A keymap with one key (evdev code 1) that types `a`, as `wtype` makes one:
+/// it has the usual modifiers but maps no key to them, so no `Hyper` or `Meta`.
+const ONE_KEY_KEYMAP: &str = r#"xkb_keymap {
+xkb_keycodes { minimum = 8; maximum = 255; <K1> = 9; };
+xkb_types { include "complete" };
+xkb_compatibility { include "complete" };
+xkb_symbols { key <K1> {[ a ]}; };
+};
+"#;
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "globals".into());
@@ -540,8 +716,116 @@ fn main() {
             // Runs until killed (`timeout SECONDS protocol_probe idle MS`).
             while queue.blocking_dispatch(&mut probe).is_ok() {}
         }
+        "ext-clipboard" => {
+            let (Some(manager), Some(seat)) = (probe.ext_data_control.clone(), probe.seat.clone()) else {
+                println!("ext_data_control_manager_v1 is not advertised");
+                std::process::exit(2);
+            };
+            let _device = manager.get_data_device(&seat, &qh, ());
+            for _ in 0..2 {
+                if queue.roundtrip(&mut probe).is_err() {
+                    eprintln!("roundtrip failed");
+                    std::process::exit(1);
+                }
+            }
+            for line in &probe.log {
+                println!("{line}");
+            }
+        }
+        "drm-lease" => {
+            if probe.lease_devices.is_empty() {
+                println!("wp_drm_lease_device_v1 is not advertised");
+                std::process::exit(2);
+            }
+            for _ in 0..2 {
+                if queue.roundtrip(&mut probe).is_err() {
+                    eprintln!("roundtrip failed");
+                    std::process::exit(1);
+                }
+            }
+            for line in &probe.log {
+                println!("{line}");
+            }
+            if let (Some(secs), Some((device, connector))) =
+                (std::env::args().nth(2).and_then(|v| v.parse().ok()), probe.lease_connectors.first().cloned())
+            {
+                let request = device.create_lease_request(&qh, ());
+                request.request_connector(&connector);
+                let _lease = request.submit(&qh, ());
+                // The process ends the lease: a blocking read has no time limit.
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    std::process::exit(0);
+                });
+                while queue.blocking_dispatch(&mut probe).is_ok() {}
+            }
+        }
+        "vtype" => {
+            use std::io::{Seek, Write};
+            use std::os::fd::AsFd;
+            let mask: u32 = std::env::args().nth(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let (Some(manager), Some(seat)) = (probe.vk_manager.clone(), probe.seat.clone()) else {
+                println!("zwp_virtual_keyboard_manager_v1 is not advertised");
+                std::process::exit(2);
+            };
+            let vk = manager.create_virtual_keyboard(&seat, &qh, ());
+            let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+            let path = format!("{dir}/vtype-{}.xkb", std::process::id());
+            let written = std::fs::File::options().read(true).write(true).create_new(true).open(&path).and_then(|mut file| {
+                file.write_all(ONE_KEY_KEYMAP.as_bytes())?;
+                file.write_all(&[0])?;
+                file.rewind()?;
+                Ok(file)
+            });
+            let _ = std::fs::remove_file(&path);
+            let file = match written {
+                Ok(file) => file,
+                Err(err) => {
+                    eprintln!("cannot write the keymap: {err}");
+                    std::process::exit(1);
+                }
+            };
+            vk.keymap(1, file.as_fd(), ONE_KEY_KEYMAP.len() as u32 + 1);
+            vk.modifiers(mask, 0, 0, 0);
+            vk.key(0, 1, 1);
+            vk.key(1, 1, 0);
+            let done = queue.roundtrip(&mut probe).is_ok();
+            println!("typed one key with modifiers {mask}: {}", if done { "ok" } else { "refused" });
+        }
+        "im" => {
+            let secs: u64 = std::env::args().nth(2).and_then(|v| v.parse().ok()).unwrap_or(10);
+            let (Some(vks), Some(ims), Some(seat)) = (probe.vk_manager.clone(), probe.im_manager.clone(), probe.seat.clone()) else {
+                println!("zwp_virtual_keyboard_manager_v1 / zwp_input_method_manager_v2 is not advertised");
+                std::process::exit(2);
+            };
+            probe.eat_shift = std::env::args().nth(3).as_deref() == Some("eat-shift");
+            probe.vk = Some(vks.create_virtual_keyboard(&seat, &qh, ()));
+            let im = ims.get_input_method(&seat, &qh, ());
+            let grab = im.grab_keyboard(&qh, ());
+            let _ = queue.roundtrip(&mut probe);
+            // The process ends the grab: a blocking read has no time limit.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+                std::process::exit(0);
+            });
+            println!("im: keyboard grabbed");
+            while queue.blocking_dispatch(&mut probe).is_ok() {}
+            grab.release();
+        }
+        "lock-abandon" => {
+            let times: u32 = std::env::args().nth(2).and_then(|v| v.parse().ok()).unwrap_or(2);
+            let Some(manager) = probe.lock_manager.clone() else {
+                println!("ext_session_lock_manager_v1 is not advertised");
+                std::process::exit(2);
+            };
+            for _ in 0..times {
+                manager.lock(&qh, ()).destroy();
+            }
+            let done = queue.roundtrip(&mut probe).is_ok();
+            println!("abandoned {times} locks: {}", if done { "ok" } else { "refused" });
+        }
         other => {
-            eprintln!("unknown mode '{other}' (globals, xdg-output, toplevels, idle)");
+            eprintln!("unknown mode '{other}' (globals, xdg-output, toplevels, idle, ext-clipboard, drm-lease, vtype, im, lock-abandon)");
             std::process::exit(2);
         }
     }

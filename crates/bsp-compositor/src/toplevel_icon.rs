@@ -6,7 +6,7 @@
 //! complain over a missing protocol. bspwm has no equivalent (`_NET_WM_ICON`
 //! is only read by panels).
 //!
-//! This replaces Smithay 0.7's `XdgToplevelIconManager`. That one installs
+//! This replaces Smithay's `XdgToplevelIconManager`. That one installs
 //! a destruction hook on every buffer added to an icon, which posts the
 //! `no_buffer` error when the buffer goes first. When a client disconnects,
 //! libwayland destroys its objects in any order, so the hook can fire while

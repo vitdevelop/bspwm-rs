@@ -47,8 +47,12 @@ impl WindowAdapter {
             pending_kills: Vec::new(),
             pointer: (None, None),
             hw: crate::hardware::HwModel {
-                // Matches `State::new`'s `seat.add_keyboard(_, 200, 25)`.
-                repeat: (25, 200),
+                // Matches `State::new`'s `seat.add_keyboard(XkbConfig::default(), 200, 25)`:
+                // repeat (rate 25, delay 200) and the `XKB_DEFAULT_*` names.
+                input: crate::input_config::InputModel::new(
+                    (25, 200),
+                    crate::input_config::XkbNames::from_env(),
+                ),
                 ..Default::default()
             },
         }
@@ -172,8 +176,8 @@ impl bsp_ipc::adapter::Adapter for WindowAdapter {
         self.hw.input_settings(device)
     }
 
-    fn set_input(&mut self, device: &str, action: &bsp_ipc::command::InputAction) -> Result<(), String> {
-        self.hw.set_input(device, action)
+    fn set_input(&mut self, device: &str, actions: &[bsp_ipc::command::InputAction]) -> Result<(), String> {
+        self.hw.set_input(device, actions)
     }
 }
 

@@ -3,7 +3,7 @@
 //! Values and defaults: bspwm `src/settings.h` and `src/settings.c`
 //! `load_settings()`. Settings that only affect X11/EWMH/pointer behavior
 //! (`pointer_modifier`, `click_to_focus`, `ignore_ewmh_*`, ...) are left out
-//! of the core; they belong to `bsp-compositor` once there is input to read.
+//! of the core; `bsp-compositor` keeps them.
 
 use crate::geometry::Padding;
 use crate::tree::ChildPolarity;
@@ -101,17 +101,28 @@ pub struct Settings {
     /// Command run for every new window to add rule effects
     /// (`external_rules_command`). Default: empty (none).
     pub external_rules_command: String,
-    /// Which windows honor their size hints (`honor_size_hints`). Stored and
-    /// reported; the compositor does not apply size hints yet. Default `false`.
+    /// Which windows honor their size hints (`honor_size_hints`): copied into
+    /// each new client ([`crate::node::Client::honor_size_hints`]), which
+    /// applies it in [`crate::node::Client::shown_rectangle`]. Default `false`.
     pub honor_size_hints: HonorSizeHints,
     /// `mapping_events_count`, an X11 keyboard mapping setting. Stored only.
     pub mapping_events_count: i8,
     /// `remove_disabled_monitors`. Stored only (monitors follow the outputs).
     pub remove_disabled_monitors: bool,
-    /// `remove_unplugged_monitors`. Stored only.
+    /// `remove_unplugged_monitors`: a monitor whose output is unplugged is
+    /// merged into another and removed instead of kept for the output's
+    /// return. Read by the compositor (`bsp-compositor` `lifecycle.rs`).
     pub remove_unplugged_monitors: bool,
     /// `merge_overlapping_monitors`. Stored only.
     pub merge_overlapping_monitors: bool,
+    /// bspwm-rs extension: hide the mouse cursor while typing (a key press
+    /// that is not a bare modifier) until the pointer moves. Default `false`.
+    /// Acted on by the compositor.
+    pub cursor_hide_on_typing: bool,
+    /// bspwm-rs extension: hide the mouse cursor after this many milliseconds
+    /// without pointer activity; `0` = never. Default `0`. Acted on by the
+    /// compositor.
+    pub cursor_hide_timeout: u32,
 }
 
 /// How strictly directional focus keeps to a direction.
@@ -208,6 +219,8 @@ impl Default for Settings {
             remove_disabled_monitors: false,
             remove_unplugged_monitors: false,
             merge_overlapping_monitors: false,
+            cursor_hide_on_typing: false,
+            cursor_hide_timeout: 0,
         }
     }
 }
@@ -235,6 +248,8 @@ mod tests {
         assert_eq!(s.focused_border_color, "#817f7f");
         assert_eq!(s.presel_feedback_color, "#f4d775");
         assert_eq!(s.status_prefix, "W");
+        assert!(!s.cursor_hide_on_typing);
+        assert_eq!(s.cursor_hide_timeout, 0);
     }
 
     #[test]

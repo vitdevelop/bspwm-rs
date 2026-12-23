@@ -6,13 +6,12 @@
 //! (`anvil/src/udev.rs`, cloned to the scratchpad at git tag `v0.7.0`
 //! specifically to read while writing this — its module docs point to
 //! it as "the" hardware-backend reference, and it is not vendored in
-//! the packaged crates.io source), with scope deliberately trimmed:
-//! **not** implemented here (real anvil features left out because they
-//! are unrelated to getting displays rendering — see `Cargo.toml`'s `real`
-//! feature comment): DRM lease (VR headset passthrough) and explicit sync
-//! (`drm_syncobj`). Cursor drawing (`crate::cursor`), presentation-time
-//! feedback, gestures, touch and tablets (`crate::devices`) and the
-//! multi-GPU copy route are implemented; see `docs/bsp-compositor.md`.
+//! the packaged crates.io source). Cursor drawing (`crate::cursor`),
+//! presentation-time feedback, gestures, touch and tablets
+//! (`crate::devices`), the multi-GPU copy route, DRM lease
+//! (`crate::drm_lease`), explicit sync (`crate::explicit_sync`) and variable
+//! refresh rate (`bspc output --vrr`) are implemented; see
+//! `docs/bsp-compositor.md`.
 //!
 //! bspwm has no equivalent code at all: X11 and its display manager
 //! handle session/VT/GPU ownership beneath the window manager entirely.
@@ -26,7 +25,7 @@ use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager};
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType};
 use smithay::backend::egl::{context::ContextPriority, EGLDevice, EGLDisplay};
-use smithay::backend::input::{Event as _, InputEvent, KeyState, KeyboardKeyEvent};
+use smithay::backend::input::{InputEvent, KeyState, KeyboardKeyEvent};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::GpuManager;
@@ -78,8 +77,9 @@ pub struct DrmData {
     gpus: GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
     backends: HashMap<DrmNode, DrmDeviceData>,
     keyboards: Vec<smithay::reexports::input::Device>,
-    /// Pointer devices, kept for `bspc input DEVICE -a`.
-    pointers: Vec<smithay::reexports::input::Device>,
+    /// Every libinput device, kept for `bspc input` settings
+    /// (`Backend::configure_input`).
+    input_devices: Vec<smithay::reexports::input::Device>,
     /// The default cursor image (`crate::cursor`).
     cursor_images: crate::cursor::CursorImages,
     /// When the session was last resumed, until its first frame is on screen
@@ -89,6 +89,16 @@ pub struct DrmData {
     /// drawn until the session is resumed (a frame queued in between failed,
     /// DRM master being on its way out).
     handed_over: bool,
+    /// Outputs (by connector name) variable refresh rate was turned on for
+    /// (`bspc output --vrr on`): kept across unplug, so it is turned on again
+    /// when the connector comes back.
+    vrr_wanted: std::collections::HashSet<String>,
+    /// `linux-drm-syncobj-v1` on the primary GPU, when it supports syncobj
+    /// eventfds (`crate::explicit_sync`).
+    pub(crate) syncobj: Option<smithay::wayland::drm_syncobj::DrmSyncobjState>,
+    /// `wp_drm_lease_v1`: non-desktop connectors (VR headsets) offered for lease
+    /// (`crate::drm_lease`).
+    pub(crate) leases: crate::drm_lease::Leases,
 }
 
 /// Where a capture is rendered to.
@@ -118,9 +128,17 @@ impl DrmData {
         });
     }
 
-    /// The render node captures run on: the primary GPU's.
+    /// The render node captures run on: the primary GPU's. `primary_gpu` is
+    /// already that render node (`run`), the key `GpuManager` uses.
     fn capture_render_node(&self) -> DrmNode {
-        self.backends.get(&self.primary_gpu).and_then(|d| d.render_node).unwrap_or(self.primary_gpu)
+        self.primary_gpu
+    }
+
+    /// The primary GPU's open device, if it is open. `backends` is keyed by
+    /// card node while `primary_gpu` is a render node, so it is found by its
+    /// render node, never by `backends.get(&primary_gpu)`.
+    fn primary_device(&self) -> Option<&DrmDeviceData> {
+        device_with_render_node(self.backends.values(), &self.primary_gpu, |device| device.render_node.as_ref())
     }
 
     /// Renders what `request` asks for (a whole output, or one window)
@@ -401,11 +419,8 @@ impl Backend for DrmData {
 
     fn dmabuf_imported(&mut self, dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> bool {
         use smithay::backend::renderer::ImportDma;
-        let render_node = self
-            .backends
-            .get(&self.primary_gpu)
-            .and_then(|d| d.render_node)
-            .unwrap_or(self.primary_gpu);
+        // `primary_gpu` is the primary GPU's render node, `GpuManager`'s key.
+        let render_node = self.primary_gpu;
         match self.gpus.single_renderer(&render_node) {
             Ok(mut renderer) => match renderer.import_dmabuf(dmabuf, None) {
                 Ok(_) => {
@@ -457,21 +472,54 @@ impl Backend for DrmData {
             .drm_output
             .use_mode::<_, DrmRenderElements<'_>>(drm_mode, &mut renderer, &Default::default())
             .map_err(|err| format!("output: mode switch failed: {err}\n"))?;
+        // `VRR_ENABLED` needs nothing here: Smithay keeps it in the surface's
+        // pending state across `use_mode`, and the next commit carries it.
         Ok(WlMode::from(drm_mode))
     }
 
-    fn set_pointer_accel(&mut self, device: &str, accel: f64) -> Result<(), String> {
-        let dev = self
-            .pointers
-            .iter_mut()
-            .find(|d| d.name() == device)
-            .ok_or_else(|| format!("input: unknown pointer device '{device}'.\n"))?;
-        if !dev.config_accel_is_available() {
-            return Err(format!("input: '{device}' has no acceleration setting.\n"));
+    fn set_output_vrr(&mut self, output: &Output, on: bool) -> (bool, Result<(), String>) {
+        let name = output.name();
+        let Some(id) = output.user_data().get::<UdevOutputId>().copied() else {
+            return (false, Err(format!("output: '{name}' is not a hardware output; it has no variable refresh rate.\n")));
+        };
+        let active = self.session.is_active();
+        let Some(surface) = self.backends.get_mut(&id.device_id).and_then(|device| device.surfaces.get_mut(&id.crtc)) else {
+            return (false, Err(format!("output: '{name}' is not active.\n")));
+        };
+        // While paused nothing can be tested: the wish is recorded and the
+        // resume applies it (and corrects the model if the driver refuses).
+        if active {
+            if let Err(err) = apply_vrr(surface, on) {
+                // Nothing changed; report what is really in force.
+                surface.vrr = vrr_enabled(surface);
+                return (surface.vrr, Err(format!("output: '{name}': {err}.\n")));
+            }
+            surface.vrr = vrr_enabled(surface);
+        } else {
+            surface.vrr = on;
         }
-        dev.config_accel_set_speed(accel)
-            .map(|_| ())
-            .map_err(|err| format!("input: could not set accel on '{device}': {err:?}\n"))
+        if on {
+            self.vrr_wanted.insert(name.clone());
+        } else {
+            self.vrr_wanted.remove(&name);
+        }
+        tracing::info!(output = name, on, now = surface.vrr, deferred = !active, "variable refresh rate set");
+        (surface.vrr, Ok(()))
+    }
+
+    fn configure_input(&mut self, key: &str, option: &bsp_ipc::command::InputOption) -> Result<(), String> {
+        let dev = self
+            .input_devices
+            .iter_mut()
+            .find(|d| d.sysname() == key)
+            .ok_or_else(|| format!("input: device '{key}' is gone.\n"))?;
+        crate::libinput_config::apply(dev, option)
+    }
+
+    fn input_current(&self, key: &str) -> Option<crate::input_config::Settings> {
+        let dev = self.input_devices.iter().find(|d| d.sysname() == key)?;
+        let info = crate::libinput_config::describe(dev);
+        Some(info.current)
     }
 }
 
@@ -501,7 +549,93 @@ fn crtc_property(drm: &DrmDevice, crtc: crtc::Handle, name: &str) -> Option<(smi
     })
 }
 
+/// Whether `surface`'s connector can do variable refresh rate: the CRTC has
+/// `VRR_ENABLED` and the connector reports `vrr_capable` (Smithay's
+/// `DrmCompositor::vrr_supported`). `false` while the session is paused.
+fn vrr_capable(surface: &SurfaceData) -> bool {
+    use smithay::backend::drm::VrrSupport;
+    surface
+        .drm_output
+        .with_compositor(|compositor| compositor.vrr_supported(surface.connector))
+        .is_ok_and(|support| support != VrrSupport::NotSupported)
+}
+
+/// Sets `VRR_ENABLED` on `surface`'s CRTC for the next commit. Smithay keeps it
+/// in the surface's pending state, which a resume (`DrmOutputManager::activate`)
+/// and a mode change leave alone; it is written with every atomic commit.
+fn apply_vrr(surface: &SurfaceData, on: bool) -> Result<(), String> {
+    use smithay::backend::drm::VrrSupport;
+    surface.drm_output.with_compositor(|compositor| {
+        if on {
+            match compositor.vrr_supported(surface.connector) {
+                Ok(VrrSupport::Supported) => {}
+                Ok(VrrSupport::RequiresModeset) => {
+                    tracing::info!("this connector (HDMI) needs a modeset to change variable refresh rate");
+                }
+                Ok(VrrSupport::NotSupported) => {
+                    return Err("the connector does not support variable refresh rate".to_string());
+                }
+                Err(err) => return Err(format!("cannot tell whether the connector supports variable refresh rate: {err}")),
+            }
+        }
+        if compositor.vrr_enabled() == on {
+            return Ok(());
+        }
+        compositor
+            .use_vrr(on)
+            .map_err(|err| format!("the driver refused variable refresh rate {}: {err}", if on { "on" } else { "off" }))
+    })
+}
+
+/// Whether `VRR_ENABLED` is set in `surface`'s pending state, i.e. what the
+/// next commit puts in force (Smithay's `DrmCompositor::vrr_enabled`).
+fn vrr_enabled(surface: &SurfaceData) -> bool {
+    surface.drm_output.with_compositor(|compositor| compositor.vrr_enabled())
+}
+
+/// The first of `devices` whose render node is `render_node`
+/// (`DrmData::primary_device`); pure, so it can be tested without a GPU.
+fn device_with_render_node<'a, D, N: PartialEq + 'a>(
+    devices: impl IntoIterator<Item = &'a D>,
+    render_node: &N,
+    render_node_of_device: impl Fn(&'a D) -> Option<&'a N>,
+) -> Option<&'a D>
+where
+    D: 'a,
+{
+    devices.into_iter().find(|device| render_node_of_device(device) == Some(render_node))
+}
+
+/// Whether `connector` has its `non-desktop` property set (a VR headset): it is
+/// offered for DRM lease instead of becoming an output (`crate::drm_lease`).
+/// `Err` when its properties could not be read (the list, or one property
+/// before a `non-desktop` one was found): the caller decides what that means.
+fn connector_non_desktop(drm: &DrmDevice, connector: connector::Handle) -> Result<bool, String> {
+    use smithay::reexports::drm::control::Device as ControlDevice;
+    let props = drm.get_properties(connector).map_err(|err| format!("cannot read the connector's properties: {err}"))?;
+    let (ids, values) = props.as_props_and_values();
+    let mut failed = None;
+    for (id, value) in ids.iter().zip(values) {
+        match drm.get_property(*id) {
+            Ok(info) if info.name().to_bytes() == b"non-desktop" => {
+                return Ok(info.value_type().convert_value(*value).as_boolean() == Some(true));
+            }
+            Ok(_) => {}
+            Err(err) => failed = Some(err),
+        }
+    }
+    match failed {
+        Some(err) => Err(format!("cannot read a connector property: {err}")),
+        None => Ok(false),
+    }
+}
+
 impl DrmData {
+    /// The DRM device of GPU `node`, if it is open (`crate::drm_lease`).
+    pub(crate) fn drm_device(&self, node: DrmNode) -> Option<&DrmDevice> {
+        self.backends.get(&node).map(|device| device.drm_output_manager.device())
+    }
+
     /// The DRM device and CRTC driving `output`.
     fn crtc_of(&self, output: &Output) -> Option<(&DrmDevice, crtc::Handle)> {
         let id = output.user_data().get::<UdevOutputId>()?;
@@ -700,6 +834,9 @@ struct SurfaceData {
     regamma: bool,
     /// A retry timer for a failed render is armed (`reschedule`).
     retry_armed: bool,
+    /// Variable refresh rate is wanted on this output (applied again after a
+    /// resume and a mode change).
+    vrr: bool,
 }
 
 impl State<DrmData> {
@@ -710,6 +847,12 @@ impl State<DrmData> {
     /// device access entirely; a window manager never opens `/dev/dri/*`
     /// itself.
     fn device_added(&mut self, node: DrmNode, path: &std::path::Path) {
+        // udev can report a node twice: opening it again would replace its
+        // device, outputs and lease state.
+        if self.backend_data.backends.contains_key(&node) {
+            tracing::debug!(%node, "udev reported an already-open DRM device again; ignored");
+            return;
+        }
         let fd = match self.backend_data.session.open(
             path,
             OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
@@ -771,7 +914,7 @@ impl State<DrmData> {
         }
 
         let allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
-        let framebuffer_exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
+        let framebuffer_exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
 
         let own_formats = match self.backend_data.gpus.single_renderer(&render_node) {
             Ok(mut renderer) => renderer
@@ -867,6 +1010,20 @@ impl State<DrmData> {
                 registration_token,
             },
         );
+        // `linux-drm-syncobj-v1` lives on the primary GPU: created when it is
+        // opened (at start-up, or again after it was removed).
+        if is_primary && self.backend_data.syncobj.is_none() {
+            let fd = self
+                .backend_data
+                .backends
+                .get(&node)
+                .map(|device| device.drm_output_manager.device().device_fd().clone());
+            if let Some(fd) = fd {
+                self.backend_data.syncobj = crate::explicit_sync::create(&self.display_handle, &fd);
+            }
+        }
+        // Before the scan, so a headset already plugged in can be offered.
+        self.backend_data.leases.device_added(&self.display_handle, node);
 
         self.device_changed(node);
     }
@@ -920,6 +1077,24 @@ impl State<DrmData> {
         let Some(device) = self.backend_data.backends.get_mut(&node) else {
             return;
         };
+        // A VR headset: never an output or a monitor, only offered for lease.
+        let non_desktop = match connector_non_desktop(device.drm_output_manager.device(), connector.handle()) {
+            Ok(non_desktop) => non_desktop,
+            Err(err) => {
+                // A headset already known stays one; an unknown connector is
+                // taken for an ordinary output.
+                let known = self.backend_data.leases.is_recorded(node, connector.handle());
+                tracing::warn!(%node, connector = ?connector.handle(), known_non_desktop = known, "{err}; keeping the connector's earlier classification");
+                known
+            }
+        };
+        if non_desktop {
+            let name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
+            let (make, model) = connector_make_model(device.drm_output_manager.device(), &connector)
+                .unwrap_or_else(|| ("Unknown".into(), "Unknown".into()));
+            self.backend_data.leases.offer(node, connector.handle(), crtc, name, format!("{make} {model}"));
+            return;
+        }
         let render_node = device.render_node.unwrap_or(self.backend_data.primary_gpu);
         let mut renderer = match renderer_for(
             &mut self.backend_data.gpus,
@@ -965,6 +1140,7 @@ impl State<DrmData> {
                 subpixel: connector.subpixel().into(),
                 make,
                 model,
+                serial_number: "Unknown".into(),
             },
         );
         // bspwm: monitors are laid out however RandR reports them;
@@ -983,7 +1159,7 @@ impl State<DrmData> {
 
         // Before the output is announced anywhere: if the CRTC cannot be set
         // up, nothing (global, space mapping, monitor) is left of it.
-        let drm_output = match device.drm_output_manager.initialize_output::<_, DrmRenderElements<'_>>(
+        let drm_output = match device.drm_output_manager.lock().initialize_output::<_, DrmRenderElements<'_>>(
             crtc,
             drm_mode,
             &[connector.handle()],
@@ -1027,21 +1203,31 @@ impl State<DrmData> {
             added = Some(bsp_ipc::report::Event::MonitorAdd { id: monitor_id.0, name: output_name.clone(), geometry: rect });
         }
 
-        device.surfaces.insert(
-            crtc,
-            SurfaceData {
-                copy_route_failed: false,
-                connector: connector.handle(),
-                powered: true,
-                dirty: true,
-                frame_pending: false,
-                modes: connector.modes().to_vec(),
-                drm_output,
-                gamma: None,
-                regamma: false,
-                retry_armed: false,
-            },
-        );
+        let mut surface = SurfaceData {
+            copy_route_failed: false,
+            connector: connector.handle(),
+            powered: true,
+            dirty: true,
+            frame_pending: false,
+            modes: connector.modes().to_vec(),
+            drm_output,
+            gamma: None,
+            regamma: false,
+            retry_armed: false,
+            vrr: false,
+        };
+        // Variable refresh rate is off unless it was turned on for this
+        // connector before it was unplugged.
+        let vrr_capable = vrr_capable(&surface);
+        if vrr_capable && self.backend_data.vrr_wanted.contains(&output_name) {
+            match apply_vrr(&surface, true) {
+                Ok(()) => surface.vrr = vrr_enabled(&surface),
+                Err(err) => tracing::warn!(output_name, "variable refresh rate not turned on again: {err}"),
+            }
+        }
+        let vrr = surface.vrr;
+        tracing::debug!(output_name, vrr_capable, vrr, "variable refresh rate");
+        device.surfaces.insert(crtc, surface);
         crate::session_lock::output_added(self, &output);
         self.adapter.hw.outputs.push(crate::hardware::HwOutput {
             name: output_name.clone(),
@@ -1050,6 +1236,8 @@ impl State<DrmData> {
             scale: 1.0,
             position: (position.x, position.y),
             transform: Default::default(),
+            vrr_capable,
+            vrr,
         });
         if let Some(id) = rewired {
             crate::lifecycle::rewired(self, id, rect);
@@ -1063,8 +1251,12 @@ impl State<DrmData> {
         // draws its first frame.
     }
 
-    fn connector_disconnected(&mut self, node: DrmNode, _connector: connector::Info, crtc: crtc::Handle) {
+    fn connector_disconnected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
         tracing::debug!(%node, ?crtc, "connector disconnected");
+        // A headset offered for lease had no output.
+        if self.backend_data.leases.withdraw(node, connector.handle()) {
+            return;
+        }
         let Some(device) = self.backend_data.backends.get_mut(&node) else {
             return;
         };
@@ -1095,6 +1287,14 @@ impl State<DrmData> {
             %node, render_node = ?device.render_node, outputs = device.surfaces.len(),
             "DRM device removed; dropping its outputs and its renderer"
         );
+        self.backend_data.leases.device_removed(node);
+        // Explicit sync waited on this device: withdrawn with it, offered again
+        // when the primary GPU comes back (`device_added`).
+        if device.render_node == Some(self.backend_data.primary_gpu) {
+            if let Some(syncobj) = self.backend_data.syncobj.take() {
+                crate::explicit_sync::withdraw(self, syncobj);
+            }
+        }
         for (crtc, _surface) in device.surfaces {
             let output = self
                 .space
@@ -1117,6 +1317,27 @@ impl State<DrmData> {
 
 }
 
+/// The VT number in what `/sys/class/tty/tty0/active` holds (`tty2`).
+fn vt_number(active: &str) -> Option<i32> {
+    active.trim().strip_prefix("tty")?.parse().ok()
+}
+
+impl DrmData {
+    /// Draws again after a [`State::hand_over_screen`] whose VT switch did not
+    /// happen, and writes back the gamma ramps it reset. (The leases it revoked
+    /// are gone; their connectors are offered again.)
+    fn take_screen_back(&mut self) {
+        self.handed_over = false;
+        for surface in self.backends.values_mut().flat_map(|device| device.surfaces.values_mut()) {
+            // From scratch, as after a resume: without damage there would be no
+            // frame, and the ramp is written after one.
+            surface.drm_output.reset_buffers();
+            surface.regamma = surface.gamma.is_some();
+        }
+        self.queue_redraw();
+    }
+}
+
 impl State<DrmData> {
     /// `Ctrl+Alt+F<vt>`: leaves the screen in a state the next session can take
     /// over at once, then asks logind for the switch.
@@ -1128,7 +1349,14 @@ impl State<DrmData> {
     /// the monitor keeps its signal and the next session needs no full modeset.
     /// Clearing the planes alone made a window shown on an overlay plane (direct
     /// scan-out) vanish for the moment before the switch, leaving its border.
+    ///
+    /// Nothing for the VT we are on: there is no switch, so no resume that would
+    /// give back what the hand-over takes (a leased headset, the gamma ramp).
     fn switch_vt(&mut self, vt: i32) {
+        if std::fs::read_to_string("/sys/class/tty/tty0/active").is_ok_and(|active| vt_number(&active) == Some(vt)) {
+            tracing::debug!(vt, "already on this VT");
+            return;
+        }
         let started = std::time::Instant::now();
         tracing::info!(vt, "VT switch requested");
         self.hand_over_screen();
@@ -1142,15 +1370,14 @@ impl State<DrmData> {
                 let _ = self.handle.insert_source(Timer::from_duration(std::time::Duration::from_secs(1)), |_, _, state| {
                     if state.backend_data.handed_over && state.backend_data.session.is_active() {
                         tracing::warn!("the VT switch did not happen; drawing again");
-                        state.backend_data.handed_over = false;
-                        state.backend_data.queue_redraw();
+                        state.backend_data.take_screen_back();
                     }
                     TimeoutAction::Drop
                 });
             }
             Err(err) => {
                 tracing::warn!(vt, "failed to switch VT: {err}");
-                self.backend_data.queue_redraw();
+                self.backend_data.take_screen_back();
             }
         }
     }
@@ -1160,8 +1387,11 @@ impl State<DrmData> {
     /// composited on the primary plane, our cursor and overlay planes off, and
     /// the gamma table back to identity (a gamma client's ramp, gammastep's,
     /// would otherwise stay on the next session; it is written again on
-    /// resume). Must run while we still hold DRM master.
+    /// resume), and every DRM lease revoked (`REVOKE_LEASE` is a master
+    /// ioctl, so it cannot wait for `PauseSession`). Must run while we still
+    /// hold DRM master.
     pub(crate) fn hand_over_screen(&mut self) {
+        self.backend_data.leases.revoke_all();
         let targets: Vec<(DrmNode, crtc::Handle)> = self
             .backend_data
             .backends
@@ -1295,7 +1525,7 @@ impl State<DrmData> {
         }
         if let (Some(ramp), Some(device)) = (regamma, self.backend_data.backends.get(&node)) {
             if let Err(err) = write_gamma_lut(device.drm_output_manager.device(), crtc, Some(&ramp)) {
-                tracing::warn!(?crtc, "failed to restore the gamma ramp after a resume: {err}");
+                tracing::warn!(?crtc, "failed to restore the gamma ramp: {err}");
             }
         }
     }
@@ -1372,13 +1602,16 @@ impl State<DrmData> {
         };
 
         let output_loc = self.space.output_geometry(&output).map_or_else(Default::default, |g| g.loc);
-        let cursor = crate::cursor::cursor_elements(
-            &mut renderer,
-            &mut self.backend_data.cursor_images,
-            &self.cursor_status,
-            self.pointer.current_location() - output_loc.to_f64(),
-            smithay::utils::Scale::from(output.current_scale().fractional_scale()),
-        );
+        let cursor = match crate::cursor_hide::cursor_to_draw(&self.cursor_hide, &self.cursor_status) {
+            Some(status) => crate::cursor::cursor_elements(
+                &mut renderer,
+                &mut self.backend_data.cursor_images,
+                status,
+                self.pointer.current_location() - output_loc.to_f64(),
+                smithay::utils::Scale::from(output.current_scale().fractional_scale()),
+            ),
+            None => Vec::new(),
+        };
         let locked = self.protocols.session_lock.locked;
         let Some(elements) = crate::render::output_elements(&output, &self.space, &self.wm, locked, &mut renderer, cursor)
         else {
@@ -1507,9 +1740,10 @@ fn process_input_event(state: &mut State<DrmData>, event: InputEvent<LibinputInp
     // user activity for idle timers.
     state.backend_data.queue_redraw();
     crate::protocols::notify_activity(state);
+    crate::cursor_hide::on_input_event(state, &event);
     match event {
         InputEvent::DeviceAdded { mut device } => {
-            tracing::info!(name = device.name(), "input device added");
+            tracing::info!(name = &*device.name(), "input device added");
             if device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool) {
                 crate::devices::tablet_added(state, &device);
             }
@@ -1517,46 +1751,63 @@ fn process_input_event(state: &mut State<DrmData>, event: InputEvent<LibinputInp
                 if let Some(led_state) = state.seat.get_keyboard().map(|k| k.led_state()) {
                     device.led_update(led_state.into());
                 }
-                state.backend_data.keyboards.push(device);
-            } else if device.has_capability(smithay::reexports::input::DeviceCapability::Pointer) {
-                let name = device.name().to_string();
-                let accel = if device.config_accel_is_available() { device.config_accel_speed() } else { 0.0 };
-                state.adapter.hw.pointers.push((name, accel));
-                state.backend_data.pointers.push(device);
+                state.backend_data.keyboards.push(device.clone());
             }
+            // Stored `bspc input` settings for its class and name.
+            let info = crate::libinput_config::describe(&device);
+            let key = info.key.clone();
+            for option in state.adapter.hw.input.added(info) {
+                if let Err(msg) = crate::libinput_config::apply(&mut device, &option) {
+                    tracing::warn!(device = &*device.name(), "{}", msg.trim_end());
+                }
+            }
+            // What libinput really took.
+            let after = crate::libinput_config::describe(&device);
+            state.adapter.hw.input.set_current(&key, after.current);
+            state.backend_data.input_devices.retain(|d| d != &device);
+            state.backend_data.input_devices.push(device);
         }
         InputEvent::DeviceRemoved { device } => {
+            crate::hotkeys::device_removed(state, crate::devices::device_key(device.sysname()));
             if device.has_capability(smithay::reexports::input::DeviceCapability::TabletTool) {
                 crate::devices::tablet_removed(state, &device);
             }
             state.backend_data.keyboards.retain(|d| d != &device);
-            if state.backend_data.pointers.iter().any(|d| d == &device) {
-                state.backend_data.pointers.retain(|d| d != &device);
-                let name = device.name();
-                state.adapter.hw.pointers.retain(|(n, _)| n != name);
-            }
+            state.backend_data.input_devices.retain(|d| d != &device);
+            state.adapter.hw.input.removed(device.sysname());
         }
         InputEvent::Keyboard { event } => {
             let keycode = event.key_code();
             let key_state = event.state();
             let pressed = key_state == KeyState::Pressed;
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            let time = smithay::backend::input::Event::time_msec(&event);
+            let time = smithay::backend::input::Event::time(&event);
             let Some(keyboard) = state.seat.get_keyboard() else {
                 return;
             };
             let mut switch_to = None;
+            let mut typed = false;
+            // A program typing through a virtual keyboard may have left its keymap.
+            crate::virtual_keyboard::restore_seat_keymap(state);
             keyboard.input::<(), _>(state, keycode, key_state, serial, time, |data, mods, sym| {
+                typed = pressed && !crate::input::is_modifier_key(&sym);
+                // Both keys are taken before the hotkey filter, and recorded
+                // as withheld there: their release (libinput sends the `F<n>`
+                // release when the session pauses, or after it resumes)
+                // follows to nowhere, not to the focused client unpaired.
                 if crate::input::is_emergency_quit(mods, &sym, pressed) {
                     data.running = false;
+                    data.hotkey_keys.swallow(sym.raw_code().raw());
                     return FilterResult::Intercept(());
                 }
                 if let Some(vt) = crate::input::vt_switch_target(mods, &sym, pressed) {
                     switch_to = Some(vt);
+                    data.hotkey_keys.swallow(sym.raw_code().raw());
                     return FilterResult::Intercept(());
                 }
                 crate::hotkeys::filter(data, mods, sym, pressed)
             });
+            crate::cursor_hide::key_pressed(state, typed);
             // Outside the keyboard's own handling: this renders and commits.
             if let Some(vt) = switch_to {
                 state.switch_vt(vt);
@@ -1568,8 +1819,7 @@ fn process_input_event(state: &mut State<DrmData>, event: InputEvent<LibinputInp
                 state,
                 event.delta(),
                 event.delta_unaccel(),
-                event.time(),
-                smithay::backend::input::Event::time_msec(&event),
+                smithay::backend::input::Event::time(&event),
             );
         }
         InputEvent::PointerButton { event } => crate::input::on_pointer_button(state, event),
@@ -1587,19 +1837,19 @@ fn process_input_event(state: &mut State<DrmData>, event: InputEvent<LibinputInp
 /// nested backend does — every piece from `hotkeys`/`bspwmrc`/`ipc`
 /// onward is fully shared, generic `State<B>` code (`docs/design.md`
 /// roadmap, the hardware backend).
-pub fn run() {
+pub fn run() -> Result<(), crate::StartupFailed> {
     let mut event_loop: EventLoop<State<DrmData>> = match EventLoop::try_new() {
         Ok(l) => l,
         Err(err) => {
             tracing::error!("failed to create the event loop: {err}");
-            return;
+            return Err(crate::StartupFailed);
         }
     };
     let display: Display<State<DrmData>> = match Display::new() {
         Ok(d) => d,
         Err(err) => {
             tracing::error!("failed to create the Wayland display: {err}");
-            return;
+            return Err(crate::StartupFailed);
         }
     };
     let display_handle = display.handle();
@@ -1608,7 +1858,7 @@ pub fn run() {
         Ok(pair) => pair,
         Err(err) => {
             tracing::error!("failed to open a libseat session: {err}");
-            return;
+            return Err(crate::StartupFailed);
         }
     };
     let seat = session.seat();
@@ -1632,7 +1882,7 @@ pub fn run() {
     };
     let Some(primary_gpu) = primary_gpu else {
         tracing::error!("no GPU found on this seat");
-        return;
+        return Err(crate::StartupFailed);
     };
     tracing::info!(%primary_gpu, "using primary GPU");
     tracing::debug!(%primary_gpu, why, "primary GPU chosen");
@@ -1642,7 +1892,7 @@ pub fn run() {
         Ok(gpus) => gpus,
         Err(err) => {
             tracing::error!("failed to create the GPU manager: {err}");
-            return;
+            return Err(crate::StartupFailed);
         }
     };
 
@@ -1652,10 +1902,13 @@ pub fn run() {
         gpus,
         backends: HashMap::new(),
         keyboards: Vec::new(),
-        pointers: Vec::new(),
+        input_devices: Vec::new(),
         cursor_images: crate::cursor::CursorImages::load(),
         resumed_at: None,
         handed_over: false,
+        vrr_wanted: Default::default(),
+        syncobj: None,
+        leases: Default::default(),
     };
 
     let hotkeys = crate::hotkeys::init();
@@ -1666,7 +1919,7 @@ pub fn run() {
         Ok(backend) => backend,
         Err(err) => {
             tracing::error!("failed to open the udev backend: {err}");
-            return;
+            return fail_start(&mut state);
         }
     };
     // The primary GPU first: a secondary GPU's setup (format intersection,
@@ -1694,13 +1947,8 @@ pub fn run() {
     {
         use smithay::backend::renderer::ImportDma;
         use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
-        let primary = state.backend_data.primary_gpu;
-        let render_node = state
-            .backend_data
-            .backends
-            .get(&primary)
-            .and_then(|d| d.render_node)
-            .unwrap_or(primary);
+        // `primary_gpu` is the primary GPU's render node, `GpuManager`'s key.
+        let render_node = state.backend_data.primary_gpu;
         let formats = match state.backend_data.gpus.single_renderer(&render_node) {
             Ok(renderer) => Some(renderer.dmabuf_formats().iter().copied().collect::<Vec<_>>()),
             Err(err) => {
@@ -1721,13 +1969,19 @@ pub fn run() {
         }
     }
 
+    // `linux-drm-syncobj-v1` was created by `device_added` when the primary GPU
+    // opened (only if it can wait on syncobj points with an eventfd).
+    if state.backend_data.primary_device().is_none() {
+        tracing::info!("explicit sync not offered: the primary GPU is not open");
+    }
+
     let mut libinput_context =
         Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(
             state.backend_data.session.clone().into(),
         );
     if libinput_context.udev_assign_seat(&state.backend_data.seat_name()).is_err() {
         tracing::error!("failed to assign the seat to libinput");
-        return;
+        return fail_start(&mut state);
     }
     // libinput only queues its initial "device added" events on a first
     // `dispatch()`, and its fd is not readable until then — so without
@@ -1737,16 +1991,23 @@ pub fn run() {
     if let Err(err) = libinput_context.dispatch() {
         tracing::warn!("initial libinput dispatch failed: {err}");
     }
-    let initial_devices: Vec<_> = (&mut libinput_context)
-        .filter_map(|event| match event {
-            smithay::reexports::input::Event::Device(smithay::reexports::input::event::DeviceEvent::Added(added)) => {
-                Some(smithay::reexports::input::event::EventTrait::device(&added))
+    // A switch that is on already (the lid is closed) is reported right after
+    // its device. Its binding runs a program, so it waits for the end of start-up.
+    let mut initial_switches = Vec::new();
+    {
+        use smithay::reexports::input::event::{DeviceEvent, EventTrait, SwitchEvent};
+        use smithay::reexports::input::Event;
+        let mut initial_devices = Vec::new();
+        for event in &mut libinput_context {
+            match event {
+                Event::Device(DeviceEvent::Added(added)) => initial_devices.push(added.device()),
+                Event::Switch(SwitchEvent::Toggle(event)) => initial_switches.push(event),
+                _ => {}
             }
-            _ => None,
-        })
-        .collect();
-    for device in initial_devices {
-        process_input_event(&mut state, InputEvent::DeviceAdded { device });
+        }
+        for device in initial_devices {
+            process_input_event(&mut state, InputEvent::DeviceAdded { device });
+        }
     }
     // Kept for the session notifier below: libinput must be suspended when the
     // session is paused (VT switch away) and resumed when it is active again,
@@ -1760,18 +2021,25 @@ pub fn run() {
         process_input_event(state, event);
     }) {
         tracing::error!("failed to register the libinput backend: {err}");
-        return;
+        return fail_start(&mut state);
     }
 
     if let Err(err) = handle.insert_source(notifier, move |event, (), state| match event {
         SessionEvent::PauseSession => {
             tracing::info!("session paused");
             libinput_session.suspend();
+            // The release of a held key may only come after the resume.
+            state.hotkey_repeat.stop();
             for device in state.backend_data.backends.values_mut() {
                 // Too late to clear anything here (the kernel already took DRM master away on
                 // the switch); `DrmData::clear_outputs` runs before we ask for a switch.
                 device.drm_output_manager.pause();
             }
+            // Headsets are withdrawn until the resume. Leases were revoked by
+            // `hand_over_screen` for a VT switch we made; one still running (a
+            // pause we did not ask for) can only be told it is finished, as DRM
+            // master is already gone.
+            state.backend_data.leases.suspend();
         }
         SessionEvent::ActivateSession => {
             tracing::info!("session resumed");
@@ -1785,8 +2053,36 @@ pub fn run() {
             for (node, device) in &mut state.backend_data.backends {
                 // The manager also resets each output's view of its planes, which
                 // `clear_outputs` changed behind its back before the switch.
-                if let Err(err) = device.drm_output_manager.activate(false) {
+                if let Err(err) = device.drm_output_manager.lock().activate(false) {
                     tracing::warn!(%node, "failed to reactivate a DRM device: {err}");
+                }
+            }
+            // Variable refresh rate: Smithay's pending surface state survives the
+            // pause, but a `bspc output --vrr` made while paused was only recorded.
+            // What the driver refuses now is dropped from the surface and the
+            // model, so `bspc output` and wlr-output-management heads (diffed by
+            // `output_management::sync`) report what is really in force.
+            let mut vrr_changed: Vec<(DrmNode, crtc::Handle, bool)> = Vec::new();
+            for (node, device) in &mut state.backend_data.backends {
+                for (crtc, surface) in &mut device.surfaces {
+                    if let Err(err) = apply_vrr(surface, surface.vrr) {
+                        tracing::warn!(%node, "variable refresh rate not restored at the resume: {err}");
+                    }
+                    let now = vrr_enabled(surface);
+                    if now != surface.vrr {
+                        surface.vrr = now;
+                        vrr_changed.push((*node, *crtc, now));
+                    }
+                }
+            }
+            for (node, crtc, now) in vrr_changed {
+                let name = state
+                    .space
+                    .outputs()
+                    .find(|o| o.user_data().get::<UdevOutputId>().is_some_and(|id| *id == UdevOutputId { device_id: node, crtc }))
+                    .map(|o| o.name());
+                if let Some(hw) = name.and_then(|name| state.adapter.hw.outputs.iter_mut().find(|o| o.name == name)) {
+                    hw.vrr = now;
                 }
             }
             // Put the gamma ramps back before the first frame: the other session left
@@ -1836,10 +2132,13 @@ pub fn run() {
             for node in nodes {
                 state.device_changed(node);
             }
+            // After the scan: a headset unplugged during the pause was withdrawn
+            // by it and is not offered again; one plugged in was recorded.
+            state.backend_data.leases.resume();
         }
     }) {
         tracing::error!("failed to register the session notifier: {err}");
-        return;
+        return fail_start(&mut state);
     }
 
     if let Err(err) = handle.insert_source(udev_backend, |event, _, state| match event {
@@ -1880,7 +2179,7 @@ pub fn run() {
         }
     }) {
         tracing::error!("failed to register the udev backend: {err}");
-        return;
+        return fail_start(&mut state);
     }
 
     // SAFETY: `display` is moved into the `Generic` source below and is
@@ -1902,14 +2201,14 @@ pub fn run() {
         },
     ) {
         tracing::error!("failed to register the Wayland display with the event loop: {err}");
-        return;
+        return fail_start(&mut state);
     }
 
     let socket_source = match smithay::wayland::socket::ListeningSocketSource::new_auto() {
         Ok(s) => s,
         Err(err) => {
             tracing::error!("failed to create the Wayland listening socket: {err}");
-            return;
+            return fail_start(&mut state);
         }
     };
     let socket_name = socket_source.socket_name().to_string_lossy().into_owned();
@@ -1917,7 +2216,7 @@ pub fn run() {
         insert_client(&state.display_handle, stream);
     }) {
         tracing::error!("failed to register the Wayland socket with the event loop: {err}");
-        return;
+        return fail_start(&mut state);
     }
     tracing::info!(socket = socket_name, "listening on Wayland socket");
     // SAFETY: `WAYLAND_DISPLAY` is process environment, set once here
@@ -1932,7 +2231,9 @@ pub fn run() {
     crate::state::export_session_env();
     crate::xwayland::init(&mut state);
     crate::hotkeys::canonicalize_virtual_modifiers(&mut state);
-    crate::ipc::init(&mut state);
+    if crate::ipc::init(&mut state).is_err() {
+        return fail_start(&mut state);
+    }
     crate::state::export_activation_env();
     crate::bspwmrc::run();
 
@@ -1951,6 +2252,9 @@ pub fn run() {
     }
 
     crate::state::init_quit_signals(&mut state);
+    for event in initial_switches {
+        process_input_event(&mut state, InputEvent::SwitchToggle { event });
+    }
 
     tracing::info!("real hardware compositor ready");
 
@@ -1974,10 +2278,62 @@ pub fn run() {
             let _ = display_handle.clone().flush_clients();
         }
     }
-    // Leave the screen to the console or the next session as a VT switch does
-    // (Smithay's own restore of the start-up state fails on NVIDIA: the
-    // framebuffer it captured is gone by now).
-    if state.backend_data.session.is_active() {
-        state.hand_over_screen();
+    leave_screen(&mut state);
+    Ok(())
+}
+
+/// Leaves the screen to the console or the next session as a VT switch does.
+/// The devices are paused after it: dropping an active one makes Smithay turn
+/// the outputs off and then restore the start-up state, which fails on NVIDIA
+/// (the framebuffer it captured is gone by now) and would undo the hand-over.
+fn leave_screen(state: &mut State<DrmData>) {
+    if !state.backend_data.session.is_active() {
+        return;
+    }
+    state.hand_over_screen();
+    for device in state.backend_data.backends.values_mut() {
+        device.drm_output_manager.pause();
+    }
+}
+
+/// A start-up step failed after the devices were opened: leave the screen to
+/// the console as at a normal exit (bspwm: `err()` exits 1), then report it.
+fn fail_start(state: &mut State<DrmData>) -> Result<(), crate::StartupFailed> {
+    leave_screen(state);
+    Err(crate::StartupFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{device_with_render_node, vt_number};
+
+    #[test]
+    fn the_active_vt_is_read_from_sysfs() {
+        assert_eq!(vt_number("tty2\n"), Some(2));
+        assert_eq!(vt_number("tty12"), Some(12));
+        // A serial console, or nothing.
+        assert_eq!(vt_number("ttyS0\n"), None);
+        assert_eq!(vt_number(""), None);
+    }
+
+    /// A stand-in for `DrmDeviceData`: its card node and render node.
+    struct Device {
+        card: u32,
+        render: Option<u32>,
+    }
+
+    #[test]
+    fn the_primary_device_is_found_by_its_render_node_not_its_card_node() {
+        // `backends` is keyed by card node (card0 = 226:0, card1 = 226:1) while
+        // the primary GPU is known by its render node (renderD129 = 226:129).
+        let devices = [Device { card: 0, render: Some(128) }, Device { card: 1, render: Some(129) }];
+        let found = device_with_render_node(devices.iter(), &129, |d| d.render.as_ref());
+        assert_eq!(found.map(|d| d.card), Some(1));
+        // A card node number is never mistaken for a render node.
+        assert!(device_with_render_node(devices.iter(), &1, |d| d.render.as_ref()).is_none());
+        // A GPU without a render node is keyed by its card node on both sides.
+        let devices = [Device { card: 0, render: Some(0) }, Device { card: 1, render: None }];
+        assert_eq!(device_with_render_node(devices.iter(), &0, |d| d.render.as_ref()).map(|d| d.card), Some(0));
+        assert!(device_with_render_node(devices.iter(), &1, |d| d.render.as_ref()).is_none());
     }
 }

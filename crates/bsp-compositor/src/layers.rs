@@ -92,7 +92,6 @@ impl<Bd: Backend + 'static> WlrLayerShellHandler for State<Bd> {
         }
     }
 }
-smithay::delegate_layer_shell!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> State<Bd> {
     /// The `Output` showing the focused `bsp-core` monitor, if any.

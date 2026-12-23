@@ -30,7 +30,7 @@ use smithay::wayland::compositor::{with_surface_tree_downward, CompositorHandler
 use smithay::wayland::fifo::{FifoBarrierCachedState, FifoManagerState};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
-use smithay::wayland::shell::xdg::dialog::{XdgDialogHandler, XdgDialogState};
+use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler, XdgDialogState};
 use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::tablet_manager::TabletManagerState;
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
@@ -234,21 +234,6 @@ pub fn periodic_syncs<Bd: Backend + 'static>(state: &mut State<Bd>) {
     crate::output_management::sync(state);
 }
 
-#[cfg(test)]
-mod periodic_tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn the_periodic_syncs_run_at_most_once_per_interval() {
-        let t0 = Instant::now();
-        assert_eq!(periodic_wait(None, t0), None, "the first turn runs");
-        assert_eq!(periodic_wait(Some(t0), t0 + Duration::from_millis(1)), Some(PERIODIC_SYNC_EVERY - Duration::from_millis(1)));
-        assert_eq!(periodic_wait(Some(t0), t0 + PERIODIC_SYNC_EVERY), None);
-        assert_eq!(periodic_wait(Some(t0), t0 + Duration::from_secs(1)), None);
-    }
-}
-
 /// Wakes the compositor when a commit-timed commit becomes due. Such a
 /// commit waits behind a barrier that is otherwise only checked when a frame
 /// ends, and an idle compositor draws none: so, after each event-loop turn,
@@ -317,8 +302,8 @@ impl<Bd: Backend + 'static> State<Bd> {
 }
 
 impl<Bd: Backend + 'static> XdgDialogHandler for State<Bd> {
-    fn modal_changed(&mut self, toplevel: ToplevelSurface, is_modal: bool) {
-        if !is_modal {
+    fn dialog_hint_changed(&mut self, toplevel: ToplevelSurface, hint: ToplevelDialogHint) {
+        if hint != ToplevelDialogHint::Modal {
             return;
         }
         if let Some(window) = self.window_for_surface(toplevel.wl_surface()) {
@@ -326,40 +311,48 @@ impl<Bd: Backend + 'static> XdgDialogHandler for State<Bd> {
         }
     }
 }
-smithay::delegate_xdg_dialog!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> XdgForeignHandler for State<Bd> {
     fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
         &mut self.protocols.extras.foreign
     }
 }
-smithay::delegate_xdg_foreign!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> XdgToplevelTagHandler for State<Bd> {
     fn set_tag(&mut self, _toplevel: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel, tag: String) {
         tracing::debug!(tag, "toplevel tag");
     }
 }
-smithay::delegate_xdg_toplevel_tag!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> XdgSystemBellHandler for State<Bd> {
     fn ring(&mut self, surface: Option<WlSurface>) {
         tracing::info!(has_surface = surface.is_some(), "system bell");
     }
 }
-smithay::delegate_xdg_system_bell!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> XWaylandKeyboardGrabHandler for State<Bd> {
+    /// `None` (no grab) while the session is locked: the keys belong to the lock screen.
     fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<crate::focus::FocusTarget> {
+        if self.protocols.session_lock.locked {
+            tracing::info!("X11 keyboard grab refused: the session is locked");
+            return None;
+        }
         let window = self.window_for_surface(surface)?;
         crate::focus::focus_target_of(&window)
     }
 }
-smithay::delegate_xwayland_keyboard_grab!(@<Bd: Backend + 'static> State<Bd>);
 
-smithay::delegate_alpha_modifier!(@<Bd: Backend + 'static> State<Bd>);
-smithay::delegate_fifo!(@<Bd: Backend + 'static> State<Bd>);
-smithay::delegate_commit_timing!(@<Bd: Backend + 'static> State<Bd>);
-smithay::delegate_pointer_gestures!(@<Bd: Backend + 'static> State<Bd>);
+#[cfg(test)]
+mod periodic_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
 
-smithay::delegate_tablet_manager!(@<Bd: Backend + 'static> State<Bd>);
+    #[test]
+    fn the_periodic_syncs_run_at_most_once_per_interval() {
+        let t0 = Instant::now();
+        assert_eq!(periodic_wait(None, t0), None, "the first turn runs");
+        assert_eq!(periodic_wait(Some(t0), t0 + Duration::from_millis(1)), Some(PERIODIC_SYNC_EVERY - Duration::from_millis(1)));
+        assert_eq!(periodic_wait(Some(t0), t0 + PERIODIC_SYNC_EVERY), None);
+        assert_eq!(periodic_wait(Some(t0), t0 + Duration::from_secs(1)), None);
+    }
+}

@@ -195,10 +195,9 @@ impl AsRawFd for Connection {
 
 /// A `subscribe`d connection's state.
 ///
-/// bspwm: `src/types.h` `subscriber_list_t` (`field`/`count`; `fifo_path`
-/// is not implemented yet — `docs/bsp-ipc.md`, IPC scope).
+/// bspwm: `src/types.h` `subscriber_list_t` (`stream`/`fifo_path`/`field`/`count`).
 pub struct Subscriber {
-    connection: Connection,
+    sink: Sink,
     masks: Vec<SubscriberMask>,
     /// Remaining event deliveries before this subscriber is dropped, or
     /// `None` for unlimited (`-c`/`--count`).
@@ -207,6 +206,159 @@ pub struct Subscriber {
     /// behind here instead of being dropped; the queue is written out
     /// whenever the next line is delivered.
     queued: Vec<u8>,
+    /// The count ran out: nothing more is accepted, and the subscriber is
+    /// dropped as soon as what is queued has been written (bspwm blocks
+    /// until a FIFO reader has taken it; this does not).
+    done: bool,
+}
+
+/// Where a subscriber's lines go: its request connection, or a FIFO.
+enum Sink {
+    Socket(Connection),
+    Fifo(FifoSink),
+}
+
+impl Sink {
+    fn write_some(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Sink::Socket(c) => c.write_some(buf),
+            Sink::Fifo(f) => f.write_some(buf),
+        }
+    }
+
+    /// A FIFO nobody has opened for reading yet.
+    fn waiting_for_reader(&self) -> bool {
+        matches!(self, Sink::Fifo(f) if f.file.is_none())
+    }
+
+    /// Opens a FIFO's write end if a reader has appeared. `false` once the
+    /// FIFO is to be given up (no reader in [`FIFO_OPEN_TIMEOUT`], or the
+    /// path is no longer ours). Does nothing for a socket or an open FIFO.
+    ///
+    /// bspwm's `fopen(fifo_path, "w")` lets a reader's `open()` return at
+    /// once; so must this, even while no line is queued, or a script that
+    /// opens the FIFO before causing its first event would wait forever.
+    fn open_if_waiting(&mut self) -> bool {
+        match self {
+            Sink::Fifo(f) if f.file.is_none() => f.try_open().is_ok(),
+            _ => true,
+        }
+    }
+}
+
+/// How long a `subscribe --fifo` FIFO waits for its first reader before it is
+/// removed (bspwm waits forever, blocking the whole window manager).
+pub const FIFO_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// bspwm: `src/subscribe.h` `FIFO_TEMPLATE`.
+const FIFO_PREFIX: &str = "bspwm_fifo.";
+
+/// The FIFO of a `subscribe --fifo` subscriber, created at `path` and removed
+/// again on drop (bspwm: `remove_subscriber()`'s `unlink(sb->fifo_path)`).
+pub struct FifoSink {
+    path: PathBuf,
+    /// `(device, inode)` of the FIFO we created: only that file is unlinked.
+    file_id: Option<(u64, u64)>,
+    /// The write end, once a reader has opened the other end.
+    file: Option<fs::File>,
+    created: std::time::Instant,
+}
+
+/// `dir/bspwm_fifo.XXXXXX` with the six characters taken from `random`
+/// (bspwm: `mktempfifo(FIFO_TEMPLATE)`'s `mkstemp` template).
+pub fn fifo_path_in(dir: &Path, random: [u8; 6]) -> PathBuf {
+    const CHARS: &[u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let suffix: String = random
+        .iter()
+        .map(|b| char::from(CHARS[usize::from(*b) % CHARS.len()]))
+        .collect();
+    dir.join(format!("{FIFO_PREFIX}{suffix}"))
+}
+
+impl FifoSink {
+    /// Creates a FIFO in `$XDG_RUNTIME_DIR`, or `/tmp` without it (bspwm:
+    /// `src/helpers.c` `mktempfifo()`).
+    pub fn create() -> io::Result<Self> {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+        Self::create_in(&dir)
+    }
+
+    /// Creates a FIFO with an unpredictable name in `dir`, mode `0600`
+    /// (bspwm: `0666`). `mknod` fails when the name exists, so a pre-existing
+    /// file or symlink is never used; a new name is tried instead.
+    pub fn create_in(dir: &Path) -> io::Result<Self> {
+        use rustix::fs::{mknodat, FileType, Mode, CWD};
+        use std::os::unix::fs::MetadataExt;
+        let mut last = io::Error::new(io::ErrorKind::AlreadyExists, "no free FIFO name");
+        for _ in 0..16 {
+            let mut random = [0u8; 6];
+            fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+            let path = fifo_path_in(dir, random);
+            match mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0) {
+                Ok(()) => {
+                    let file_id = fs::symlink_metadata(&path).ok().map(|m| (m.dev(), m.ino()));
+                    return Ok(Self { path, file_id, file: None, created: std::time::Instant::now() });
+                }
+                Err(rustix::io::Errno::EXIST) => last = io::Error::from(rustix::io::Errno::EXIST),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last)
+    }
+
+    /// Where the FIFO is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Opens the write end without blocking. `Ok(false)` while no reader has
+    /// the FIFO open (`ENXIO`); an error once [`FIFO_OPEN_TIMEOUT`] has passed.
+    fn try_open(&mut self) -> io::Result<bool> {
+        use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+        let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        match open(&self.path, flags, Mode::empty()) {
+            Ok(fd) => {
+                // Still the FIFO we made, not something put in its place.
+                let st = fstat(&fd)?;
+                let ours = self.file_id == Some((st.st_dev as u64, st.st_ino as u64));
+                if !ours || FileType::from_raw_mode(st.st_mode) != FileType::Fifo {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "FIFO was replaced"));
+                }
+                self.file = Some(fs::File::from(fd));
+                Ok(true)
+            }
+            Err(rustix::io::Errno::NXIO) => {
+                if self.created.elapsed() >= FIFO_OPEN_TIMEOUT {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "no reader opened the FIFO"))
+                } else {
+                    Ok(false)
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// One non-blocking write; `WouldBlock` while there is no reader yet or
+    /// the pipe is full, `BrokenPipe` once the reader is gone.
+    fn write_some(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.file.is_none() && !self.try_open()? {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        match self.file.as_mut() {
+            Some(f) => f.write(buf),
+            None => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+impl Drop for FifoSink {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        let ours = fs::symlink_metadata(&self.path).ok().map(|m| (m.dev(), m.ino()));
+        if ours.is_some() && ours == self.file_id {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl Subscriber {
@@ -263,8 +415,11 @@ impl Subscriber {
     /// Writes as much of the queue as the socket takes without blocking.
     /// `false` if the connection is dead.
     fn flush(&mut self) -> bool {
+        if self.queued.is_empty() {
+            return self.sink.open_if_waiting();
+        }
         while !self.queued.is_empty() {
-            match self.connection.write_some(&self.queued) {
+            match self.sink.write_some(&self.queued) {
                 Ok(0) => return false,
                 Ok(n) => {
                     self.queued.drain(..n);
@@ -290,17 +445,25 @@ impl Subscriber {
     /// bspwm's `put_status()` does. Returns `false` if the subscriber
     /// should now be dropped (write failed, or its count ran out).
     fn deliver(&mut self, line: &str) -> bool {
+        if self.done {
+            return !self.finished();
+        }
         self.queued.extend_from_slice(line.as_bytes());
         if !self.flush() || self.queued.len() > MAX_QUEUED_BYTES {
             return false;
         }
         if let Some(r) = &mut self.remaining {
-            *r -= 1;
+            *r = r.saturating_sub(1);
             if *r == 0 {
-                return false;
+                self.done = true;
             }
         }
-        true
+        !self.finished()
+    }
+
+    /// The count ran out and everything is written.
+    fn finished(&self) -> bool {
+        self.done && self.queued.is_empty()
     }
 }
 
@@ -331,11 +494,35 @@ impl Subscribers {
         count: Option<u32>,
         initial_report: &str,
     ) -> u64 {
+        self.add_sink(Sink::Socket(connection), masks, count, initial_report)
+    }
+
+    /// [`Subscribers::add`] for `subscribe --fifo`: lines go to `fifo`, which
+    /// is removed when the subscriber is dropped (bspwm: `cmd_subscribe()`
+    /// with `fifo_path` set). Nothing blocks while no reader has opened it.
+    pub fn add_fifo(
+        &mut self,
+        fifo: FifoSink,
+        masks: Vec<SubscriberMask>,
+        count: Option<u32>,
+        initial_report: &str,
+    ) -> u64 {
+        self.add_sink(Sink::Fifo(fifo), masks, count, initial_report)
+    }
+
+    fn add_sink(
+        &mut self,
+        sink: Sink,
+        masks: Vec<SubscriberMask>,
+        count: Option<u32>,
+        initial_report: &str,
+    ) -> u64 {
         let mut sub = Subscriber {
-            connection,
+            sink,
             masks,
             remaining: count,
             queued: Vec::new(),
+            done: false,
         };
         let id = self.next_id;
         self.next_id += 1;
@@ -351,7 +538,7 @@ impl Subscribers {
     pub fn broadcast_event(&mut self, event: &crate::report::Event) {
         let line = format!("{event}\n");
         self.by_id
-            .retain(|_, sub| !sub.wants(event.kind()) || sub.deliver(&line));
+            .retain(|_, sub| sub.done || !sub.wants(event.kind()) || sub.deliver(&line));
     }
 
     /// Delivers a fresh report line to every `report`-subscribed
@@ -365,7 +552,7 @@ impl Subscribers {
     pub fn broadcast_report(&mut self, report: &crate::report::Report) {
         let line = report.to_string();
         self.by_id
-            .retain(|_, sub| !sub.wants_report() || sub.deliver(&line));
+            .retain(|_, sub| sub.done || !sub.wants_report() || sub.deliver(&line));
     }
 
     /// Writes every subscriber's queued lines as far as its socket takes them
@@ -374,12 +561,14 @@ impl Subscribers {
     /// so lines held back by a full socket buffer are delivered once the reader
     /// catches up, not only when the next event happens to arrive.
     pub fn flush_all(&mut self) {
-        self.by_id.retain(|_, sub| sub.flush());
+        self.by_id.retain(|_, sub| sub.flush() && !sub.finished());
     }
 
     /// Whether any subscriber still has lines waiting for its socket.
     pub fn has_queued(&self) -> bool {
-        self.by_id.values().any(|sub| !sub.queued.is_empty())
+        self.by_id
+            .values()
+            .any(|sub| !sub.queued.is_empty() || sub.sink.waiting_for_reader())
     }
 
     /// Number of open subscribers.
@@ -471,6 +660,128 @@ mod tests {
         let mut buf = Vec::new();
         client.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, b"done\n");
+    }
+
+    #[test]
+    fn fifo_names_follow_the_template_and_depend_on_the_random_bytes() {
+        let a = fifo_path_in(Path::new("/run/user/1000"), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(a, Path::new("/run/user/1000/bspwm_fifo.abcdef"));
+        let b = fifo_path_in(Path::new("/tmp"), [255; 6]);
+        assert_eq!(b, Path::new("/tmp/bspwm_fifo.hhhhhh"));
+        assert_ne!(a.file_name(), fifo_path_in(Path::new("/x"), [9; 6]).file_name());
+    }
+
+    /// A reader that does not wait for a writer (a plain `open` would).
+    fn open_reader(path: &Path) -> fs::File {
+        use rustix::fs::{open, Mode, OFlags};
+        fs::File::from(open(path, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap())
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bsp-ipc-fifo-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_fifo_is_private_and_removed_on_drop() {
+        let dir = temp_dir("mode");
+        let fifo = FifoSink::create_in(&dir).unwrap();
+        let path = fifo.path().to_path_buf();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type()));
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        drop(fifo);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fifo_does_not_block_before_a_reader_and_then_delivers_in_order() {
+        let dir = temp_dir("deliver");
+        let fifo = FifoSink::create_in(&dir).unwrap();
+        let path = fifo.path().to_path_buf();
+        let mut subs = Subscribers::new();
+        subs.add_fifo(fifo, vec![SubscriberMask::Node], None, "");
+        let ev = |node| Event::NodeAdd { monitor: 1, desktop: 1, ip_id: 0, node };
+        // No reader yet: queued, nothing blocks, still subscribed.
+        subs.broadcast_event(&ev(1));
+        assert_eq!(subs.len(), 1);
+        assert!(subs.has_queued());
+        let mut reader = open_reader(&path);
+        subs.flush_all();
+        subs.broadcast_event(&ev(2));
+        assert!(!subs.has_queued());
+        let mut buf = [0u8; 512];
+        let n = reader.read(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text:?}");
+        assert!(lines[0].ends_with(" 1") || lines[0].contains('1'));
+        // The reader goes away: the next delivery drops the subscriber and the file.
+        drop(reader);
+        subs.broadcast_event(&ev(3));
+        assert_eq!(subs.len(), 0);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fifo_with_nothing_queued_is_opened_once_a_reader_appears() {
+        let dir = temp_dir("idle");
+        let fifo = FifoSink::create_in(&dir).unwrap();
+        let path = fifo.path().to_path_buf();
+        let mut subs = Subscribers::new();
+        subs.add_fifo(fifo, vec![SubscriberMask::Node], None, "");
+        // Nothing queued, no reader: still waiting, so the caller keeps flushing.
+        subs.flush_all();
+        assert_eq!(subs.len(), 1);
+        assert!(subs.has_queued(), "waiting for a reader counts as work to do");
+        // A reader appears (non-blocking here; a blocking open would wait for
+        // the write end): the next flush opens the write end with no event.
+        let _reader = open_reader(&path);
+        subs.flush_all();
+        assert_eq!(subs.len(), 1);
+        assert!(!subs.has_queued(), "the write end is open");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fifo_count_still_delivers_what_was_queued_before_a_reader_came() {
+        let dir = temp_dir("count");
+        let fifo = FifoSink::create_in(&dir).unwrap();
+        let path = fifo.path().to_path_buf();
+        let mut subs = Subscribers::new();
+        subs.add_fifo(fifo, vec![], Some(1), "Wreport\n");
+        assert_eq!(subs.len(), 1, "kept until the line is written");
+        let mut reader = open_reader(&path);
+        subs.flush_all();
+        assert_eq!(subs.len(), 0);
+        assert!(!path.exists());
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "Wreport\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stalled_fifo_reader_gets_dropped_instead_of_growing_memory() {
+        let dir = temp_dir("stall");
+        let fifo = FifoSink::create_in(&dir).unwrap();
+        let path = fifo.path().to_path_buf();
+        let mut subs = Subscribers::new();
+        subs.add_fifo(fifo, vec![SubscriberMask::All], None, "");
+        let _reader = open_reader(&path);
+        let ev = Event::NodeAdd { monitor: 1, desktop: 1, ip_id: 0, node: 1 };
+        for _ in 0..200_000 {
+            subs.broadcast_event(&ev);
+            if subs.is_empty() {
+                break;
+            }
+        }
+        assert!(subs.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn connected_pair(name: &str) -> (Connection, ClientStream) {

@@ -7,9 +7,10 @@
 //! privileged clients (not sandboxed, `crate::state::is_privileged`) see
 //! the global.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use smithay::backend::input::{Axis, AxisSource};
+use smithay::backend::input::{Axis, AxisSource, InputTime};
 use smithay::input::pointer::AxisFrame;
 use smithay::reexports::wayland_server::protocol::wl_pointer;
 use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum};
@@ -18,14 +19,30 @@ use wayland_protocols_wlr::virtual_pointer::v1::server::{
     zwlr_virtual_pointer_v1::{self, ZwlrVirtualPointerV1},
 };
 
+use crate::cursor_hide::ButtonSource;
 use crate::state::{Backend, State};
 
-/// Scroll events accumulated until the client's `frame` request.
-#[derive(Default)]
+/// Numbers virtual pointers for [`ButtonSource::Virtual`].
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// One virtual pointer: scroll events accumulated until the client's
+/// `frame` request, and what it is.
 pub struct PointerData {
     inner: Mutex<Pending>,
     /// The output absolute motion maps onto (`create_virtual_pointer_with_output`).
     output: Option<smithay::output::Output>,
+    /// Which source its buttons are held under (`crate::cursor_hide::HeldButtons`).
+    source: ButtonSource,
+}
+
+impl PointerData {
+    fn new(output: Option<smithay::output::Output>) -> Self {
+        PointerData {
+            inner: Mutex::default(),
+            output,
+            source: ButtonSource::Virtual(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -92,11 +109,11 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerManagerV1, (), State<Bd>>
         use zwlr_virtual_pointer_manager_v1::Request;
         match request {
             Request::CreateVirtualPointer { id, .. } => {
-                data_init.init(id, PointerData::default());
+                data_init.init(id, PointerData::new(None));
             }
             Request::CreateVirtualPointerWithOutput { output, id, .. } => {
                 let output = output.as_ref().and_then(smithay::output::Output::from_resource);
-                data_init.init(id, PointerData { inner: Mutex::default(), output });
+                data_init.init(id, PointerData::new(output));
             }
             _ => {}
         }
@@ -115,10 +132,18 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerV1, PointerData, State<Bd
     ) {
         use zwlr_virtual_pointer_v1::Request;
         tracing::trace!(?request, "virtual pointer request");
+        match &request {
+            Request::Motion { .. }
+            | Request::MotionAbsolute { .. }
+            | Request::Axis { .. }
+            | Request::AxisDiscrete { .. }
+            | Request::AxisStop { .. } => crate::cursor_hide::pointer_activity(state),
+            _ => {}
+        }
         match request {
             Request::Motion { time, dx, dy } => {
                 let delta = smithay::utils::Point::from((dx, dy));
-                crate::constraints::relative_motion(state, delta, delta, u64::from(time) * 1000, time);
+                crate::constraints::relative_motion(state, delta, delta, InputTime::from_millis(time));
             }
             Request::MotionAbsolute { time, x, y, x_extent, y_extent } => {
                 if x_extent == 0 || y_extent == 0 {
@@ -137,11 +162,16 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerV1, PointerData, State<Bd
                 )
                     .into();
                 tracing::debug!(?location, area = ?area, "virtual pointer: absolute motion");
-                crate::input::pointer_motion_to(state, location, time);
+                crate::input::pointer_motion_to(state, location, InputTime::from_millis(time));
                 crate::input::focus_follows_pointer(state);
             }
             Request::Button { time, button, state: WEnum::Value(button_state) } => {
-                crate::input::deliver_button(state, button, button_state, time);
+                // The seat sees it only when it changes whether any source
+                // holds the button (`cursor_hide::HeldButtons::set`).
+                let pressed = button_state == wl_pointer::ButtonState::Pressed;
+                if crate::cursor_hide::button(state, data.source, button, pressed) {
+                    crate::input::deliver_button(state, button, button_state, InputTime::from_millis(time));
+                }
             }
             Request::Axis { time, axis, value } => {
                 let Some(axis) = axis_of(axis) else {
@@ -192,7 +222,7 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerV1, PointerData, State<Bd
                 if pending.axes.is_empty() {
                     return;
                 }
-                let mut frame = AxisFrame::new(pending.time);
+                let mut frame = AxisFrame::new(InputTime::from_millis(pending.time));
                 if let Some(source) = pending.source {
                     frame = frame.source(source);
                 }
@@ -210,6 +240,19 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrVirtualPointerV1, PointerData, State<Bd
                 seat_pointer.frame(state);
             }
             _ => {}
+        }
+    }
+
+    /// The client is gone (killed, or sent `destroy`) with buttons still
+    /// down: forgets them, and releases on the seat's pointer those no
+    /// other source (a physical mouse, another virtual pointer) still
+    /// holds, so no button stays pressed that nobody can release, and a
+    /// physical drag on the same button goes on
+    /// (`crate::cursor_hide::HeldButtons::remove_source`).
+    fn destroyed(state: &mut State<Bd>, _client: smithay::reexports::wayland_server::backend::ClientId, _pointer: &ZwlrVirtualPointerV1, data: &PointerData) {
+        let release = crate::cursor_hide::source_gone(state, data.source);
+        for button in release {
+            crate::input::deliver_button(state, button, wl_pointer::ButtonState::Released, InputTime::now());
         }
     }
 }

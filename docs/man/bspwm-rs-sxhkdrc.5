@@ -1,0 +1,629 @@
+.\" bspwm-rs-sxhkdrc(5): the hotkey file of bspwm-rs.
+.\" Hand-written man(7).
+.TH BSPWM\-RS\-SXHKDRC 5 2026-12-20 "bspwm-rs 0.1.0" "bspwm-rs Manual"
+.SH NAME
+bspwm\-rs\-sxhkdrc \- hotkeys of bspwm\-rs
+.SH SYNOPSIS
+.I $XDG_CONFIG_HOME/sxhkd/sxhkdrc
+.br
+.I \(ti/.config/sxhkd/sxhkdrc
+.SH DESCRIPTION
+.BR bspwm\-rs (1)
+reads the same
+.I sxhkdrc
+as
+.BR sxhkd (1),
+with its own built-in hotkey daemon.
+Do not run
+.B sxhkd
+under
+.BR bspwm\-rs :
+it is an X11 program and sees no keys typed into Wayland windows.
+.PP
+The file is read once at start.
+It is read again on
+.B bspc wm \-r
+and on SIGUSR1.
+A reload replaces every binding and ends a chain in progress.
+.PP
+Hotkeys do not work while the screen is locked, while the focused window inhibits shortcuts (a virtual machine viewer, for example) or while an X11 program grabs the keyboard.
+Pointer button and wheel bindings do not work then either, nor while the pointer is grabbed (a window being dragged, an open menu).
+.SH FILE FORMAT
+A binding is a chain line followed by a command line:
+.PP
+.EX
+super + Return
+    alacritty
+.EE
+.PP
+.IP \(bu 2
+A line that starts with a character other than white space is a chain line.
+.IP \(bu 2
+A line that starts with white space is a command line.
+.IP \(bu 2
+A line whose first character is
+.B #
+is a comment.
+A
+.B #
+anywhere else is not a comment.
+.IP \(bu 2
+Blank lines are ignored.
+Leading and trailing white space is removed.
+.IP \(bu 2
+The file is read as UTF-8.
+A byte that is not valid UTF-8 becomes U+FFFD, and the log names its line.
+.IP \(bu 2
+A line ending in
+.B \e
+continues on the next line.
+The
+.B \e
+is removed and the next line is appended without its leading white space.
+A continued chain line must go on in column 0; a continued command line must stay indented.
+.IP \(bu 2
+Each binding has one command line.
+Use the shell's
+.B ;
+or
+.B &&
+to run several commands.
+.SH CHAINS
+A chain is one or more chords separated by
+.BR ; .
+Each chord must be pressed in turn:
+.PP
+.EX
+super + w ; f
+    firefox
+.EE
+.PP
+A
+.B :
+after a chord instead of
+.B ;
+locks the chain: once that chord is pressed, the chords after it can be pressed again and again until
+.B Escape
+is pressed.
+Meanwhile every other key, other hotkeys included, is swallowed.
+.PP
+.EX
+super + r : {h,j,k,l}
+    bspc node \-z {left \-20 0,bottom 0 20,top 0 \-20,right 20 0}
+.EE
+.PP
+.B Escape
+with no modifier ends a chain in progress; that
+.B Escape
+is not passed on.
+In a chain that is not locked, a key that does not continue the chain ends it and is then tried as the start of a new chain; if nothing matches it, the window gets it.
+A modifier pressed alone does not end a chain, and neither does a pointer button that no binding names.
+There is no chain timeout.
+.SH CHORDS
+A chord is modifiers and one key name, separated by
+.B +
+or spaces:
+.PP
+.EX
+super + shift + q
+ctrl + alt + Delete
+XF86AudioRaiseVolume
+.EE
+.SS Prefixes
+.TP
+.BI @ KEY
+Fire when the key is released, not when it is pressed.
+The press is not passed on to the window either (see
+.BR "What windows see" ).
+.TP
+.BI \(ti KEY
+Replay: the binding runs and the window gets the key too, press and release.
+On a chain step, the window gets that step's key and the chain goes on.
+.PP
+Both together are written
+.BR \(ti@ .
+Then the binding runs on the release, but the window gets neither the press nor the release: it never got the press, so a release alone would make no sense to it.
+.SS What windows see
+A press that a binding uses (to start, continue or complete a chain) is not passed on to the window, and neither is its release.
+A press that a release binding
+.RB ( @ )
+could fire on when it is let go is not passed on either.
+Every other press goes to the window.
+.PP
+A release always goes where its press went, even if the file was reloaded, the screen locked, the keyboard layout changed or a chain ended in between, so a window does not see a key held down that is never released, nor a release without a press.
+The one exception is a key already held when the compositor starts: no press was seen, so its release goes to the window unless a binding uses it.
+A release is matched against bindings only when its press was not passed on, except for a modifier key (below), whose press always is.
+This is what
+.BR sxhkd 's
+key and button grabs do on X11.
+.PP
+Modifier keys (Shift, Control, Alt, Super, Caps Lock, Num Lock, AltGr and the like) are the exception: both their press and their release always go to the window, so it knows which modifiers are held.
+Bindings on them still fire: the press is matched as for any key, and the release is matched when the press would have been kept from the window if it were an ordinary key (it started, continued or completed a chain, or a release binding could fire on it).
+A modifier key is matched without the modifiers it sets itself, as in
+.BR sxhkd :
+.B @Super_L
+fires when Super is tapped, also when other keys were typed while it was held;
+.B super + @Super_L
+never fires.
+.PP
+Which keys are modifier keys, and which modifiers each one sets, comes from the keyboard layout in use, not from the key's name: with the
+.B caps:ctrl_modifier
+option Caps Lock sets
+.BR control ,
+so
+.B @Caps_Lock
+fires on a tap of it.
+A key that is a modifier only in another of the configured layouts is an ordinary key while the layout where it is not is active.
+Keys that only switch layouts are passed on in full, like modifier keys.
+.PP
+This differs from X11 on purpose.
+There, a binding on a modifier key such as
+.B @Alt_L
+keeps the key from the focused window; here the window still sees the tap, so it may act on it too: a browser, for example, may show or hide its menu bar when Alt is tapped.
+.SS Modifiers
+Modifier names are lower case.
+.TP
+.BR shift ", " control ", " ctrl
+.TP
+.BR alt ", " mod1
+The same modifier.
+.TP
+.BR super ", " mod4
+The same modifier (the logo key).
+.TP
+.BR mode_switch ", " mod5
+The same modifier (AltGr, ISO_Level3_Shift).
+.TP
+.B mod3
+ISO_Level5_Shift.
+.TP
+.BR hyper ", " meta
+Mapped to whichever real modifier the current keymap gives them, when the file is loaded and when the keymap changes.
+If the keymap has none, the chord never fires.
+.TP
+.BR lock ", " mod2
+Caps Lock and Num Lock
+.RB ( mod2
+on every standard keymap).
+They are always ignored, so chords fire whatever their state.
+As in
+.BR sxhkd ,
+which removes them from every event before matching, a chord that names one never fires; a warning is logged for it.
+.TP
+.B any
+As the only modifier: fire whatever modifiers are held.
+Combined with other modifiers, the chord never fires.
+.PP
+The held modifiers must match the chord's exactly.
+.SS Key names
+Key names are xkbcommon keysym names and are case-sensitive:
+.BR a ,
+.BR Return ,
+.BR space ,
+.BR Print ,
+.BR XF86MonBrightnessUp .
+.PP
+A key is matched by its unshifted symbol.
+Write
+.BR "super + shift + a" ,
+not
+.BR "super + A" ,
+and
+.BR "super + shift + 1" ,
+not
+.BR "super + exclam" .
+.PP
+A binding with an unknown name is skipped.
+The other bindings still load.
+.SS Pointer buttons
+.BI button N
+is a pointer button, numbered as on X11:
+.B button1
+left,
+.B button2
+middle,
+.B button3
+right,
+.B button8
+and
+.B button9
+the side buttons (back and forward), higher numbers further mouse buttons, up to
+.BR button255 .
+.BR button4 ", " button5 ", " button6 " and " button7
+are the mouse wheel turned up, down, left and right: one press and release per notch.
+Touchpad scrolling does not count.
+.PP
+.EX
+super + button2
+    bspc node \-t \(tifloating
+super + {button4,button5}
+    bspc desktop \-f {prev,next}.local
+.EE
+.PP
+Modifiers,
+.BR @ ,
+.B \(ti
+and chains work as for keys.
+A press that a binding takes reaches neither the window nor the pointer actions
+.RI ( pointer_modifier ", " pointer_action1 " to " pointer_action3 ", " click_to_focus
+in
+.BR bspc\-rs (1)):
+for the same modifiers and button, an sxhkdrc binding wins.
+Clicks no binding takes work as before.
+.SS Several keyboard layouts
+With several layouts (for example
+.BR XKB_DEFAULT_LAYOUT=us,ru ),
+a key can match by its unshifted symbol in the active layout, in the first layout, or in another configured layout where it types an ASCII character.
+If the active layout's symbol is ASCII or not a character at all
+.RB ( Return ,
+.BR F1 ),
+it is tried first, then the first layout's.
+Otherwise the first layout's symbol is tried first, then the active layout's, then the ASCII one.
+The first symbol that matches a binding, given the chain in progress, is used; if none does, the first one is.
+.PP
+So with the layouts
+.BR us,ru ,
+.B super + w
+also fires while the Cyrillic layout is active, and with
+.BR fr,us ,
+.B super + 2
+fires while the French layout is active, where that key types
+.BR eacute .
+With only one layout, only that layout's symbol counts.
+.SS Key repeat
+A binding that runs on a key press runs again while the key is held, after the keyboard's repeat delay and then at its rate
+.RB ( "bspc input keyboard \-r" ;
+see
+.BR bspc\-rs (1)).
+A command with a sequence runs its next item each time.
+It stops when the key is released, another key is pressed or a modifier changes.
+.IP \(bu 2
+In
+.BR "super + r : h" ,
+a held
+.B h
+repeats, since the chain stays open; in
+.B super + r ; h
+it runs once.
+.IP \(bu 2
+Release bindings
+.RB ( @ ),
+mouse buttons, and keys that do not repeat in the keyboard layout, such as modifiers, run once.
+.IP \(bu 2
+While a synchronous
+.RB ( ; )
+command runs, nothing is repeated.
+.SH SEQUENCES
+.BI { A , B , C }
+in a chain or a command expands into one binding per item.
+.IP \(bu 2
+.BI { X \- Y }
+is a range of single characters:
+.BR {1\-9} ,
+.BR {a\-f} .
+.IP \(bu 2
+.B _
+is an empty item:
+.B super + {_,shift + }1
+gives
+.B super + 1
+and
+.BR "super + shift + 1" .
+.IP \(bu 2
+.BR \e{ ,
+.B \e}
+and, inside braces,
+.B \e,
+are literal characters.
+.IP \(bu 2
+Sequences in the chain and in the command expand in the same order.
+The
+.IR N th
+chain gets the
+.IR N th
+command.
+If one side runs out of items first, the rest of the other side is dropped.
+.IP \(bu 2
+One binding expands into at most 1024 hotkeys; the rest are dropped.
+.PP
+.EX
+super + {_,shift + }{1\-9,0}
+    bspc {desktop \-f,node \-d} \(aq\(ha{1\-9,10}\(aq
+.EE
+.SS Command cycling
+If the chain has no braces but the command has, each press runs the next item, and then the first again:
+.PP
+.EX
+super + m
+    bspc desktop \-l {monocle,tiled}
+.EE
+.SH COMMANDS
+A command runs with
+.B sh \-c
+and is not waited for, unless it is synchronous (below).
+It inherits the compositor's environment, including
+.BR WAYLAND_DISPLAY ,
+.B DISPLAY
+and
+.BR BSPWM_SOCKET .
+Its standard output and error are the compositor's (the log, under
+.BR bspwm\-rs\-session ).
+.PP
+A command whose first word is exactly
+.B bspc
+runs inside the compositor, without a process, when it is a plain list of words.
+It then behaves exactly as if sent through the socket, and runs in key-press order.
+It goes through the shell instead when it contains any of
+.BR $ ,
+.BR \(ga ,
+.BR ( ,
+.BR ) ,
+.BR & ,
+.BR | ,
+.BR ; ,
+.BR < ,
+.BR > ,
+.BR \(ti ,
+.BR * ,
+.BR ? ,
+.BR [ ,
+.B \e
+outside quotes, any of
+.BR $ ,
+.BR \(ga ,
+.B \e
+inside double quotes, a word starting with
+.BR # ,
+or an unclosed quote.
+.B bspc\-rs
+or a path to
+.B bspc
+always goes through the shell.
+.PP
+Commands run by the shell need a
+.B bspc
+on
+.BR PATH ;
+.B bspwm\-rs\-session
+provides one.
+.PP
+.B bspc config hotkeys_inline_bspc false
+sends every command through the shell.
+An inline
+.B bspc quit
+quits the compositor.
+An inline
+.B bspc subscribe
+is ignored.
+An inline command that does not parse is logged; one that fails is dropped without a message.
+.PP
+A command that starts with
+.B ;
+is synchronous: the
+.B ;
+and the blanks after it are removed, and the commands of later hotkeys wait until it exits.
+The compositor keeps running meanwhile and keys are still matched; only their commands wait, and then run in key order, inline
+.B bspc
+commands included.
+At most 32 commands wait; later ones are dropped with a warning.
+After 10 seconds the waiting commands run anyway, with a warning.
+An inline
+.B bspc
+command is over when it returns, so a synchronous one makes nothing wait.
+.PP
+.EX
+super + s
+    ; grim \-g "$(slurp)" /tmp/shot.png
+.EE
+.SH GESTURES AND SWITCHES
+These bindings are extensions; sxhkd has none.
+They work only with the real (DRM) backend.
+A chain that names a
+.B gesture:
+or
+.B switch:
+word is read this way; every other chain is an ordinary key chain.
+.TP
+.BI gesture:swipe: N : DIR
+.I DIR
+is
+.BR left ,
+.BR right ,
+.B up
+or
+.BR down .
+Fires once per
+.IR N -finger
+swipe, as soon as it has travelled 100 units along its main axis.
+.TP
+.BI gesture:pinch: N : DIR
+.I DIR
+is
+.B in
+or
+.BR out .
+Fires once per pinch, as soon as its scale drops below 0.9 or rises above 1.1.
+.TP
+.BI gesture:hold: N
+Fires when an
+.IR N -finger
+hold ends without moving.
+.TP
+.BR switch:lid: on | off
+Lid closed or opened.
+.TP
+.BR switch:tablet: on | off
+Tablet mode entered or left.
+.PP
+.I N
+is a finger count above 0.
+.IP \(bu 2
+A gesture may have modifiers:
+.BR "super + gesture:pinch:2:in" .
+They are matched exactly against what is held when the gesture begins.
+A switch takes no modifiers.
+.IP \(bu 2
+.BR @ ,
+.BR \(ti ,
+and chains
+.RB ( ;
+and
+.BR : )
+do not apply.
+An invalid gesture or switch binding is skipped.
+A synchronous command (leading
+.BR ; )
+works as for keys.
+.IP \(bu 2
+Sequences and command cycling work as for keys.
+.IP \(bu 2
+If any binding names a gesture's type and finger count (with the held modifiers), the whole gesture goes to the compositor and none of it to windows, even in an unbound direction.
+Other gestures reach windows as before.
+.IP \(bu 2
+A gesture that begins while the screen is locked, the pointer is grabbed or the focused window inhibits shortcuts goes to the windows.
+.IP \(bu 2
+Each touchpad is tracked separately.
+.IP \(bu 2
+Switch bindings do not run while the screen is locked.
+They do run while shortcuts are inhibited.
+.SS Caveats
+.IP \(bu 2
+A switch binding also runs when a device appears with its switch already on: at start with the lid closed, and again after switching back from another VT.
+Use commands that are safe to run at any time, such as turning an output off with
+.BR wlopm .
+A screen locker on
+.B switch:lid:on
+would lock every start with the lid closed.
+.IP \(bu 2
+Do not bind
+.B gesture:hold:1
+or
+.BR gesture:hold:2 .
+They swallow the short holds that stop kinetic scrolling, so a flung scroll keeps going.
+Use three or more fingers.
+.SH DIFFERENCES FROM SXHKD
+.IP \(bu 2
+There is no separate program and no command-line options: no
+.BR \-t ,
+.BR \-c ,
+.BR \-s ,
+.BR \-m ,
+.BR \-a .
+The file path is fixed and the abort key is always
+.BR Escape .
+.IP \(bu 2
+No chain timeout: a chain ends only on
+.BR Escape ,
+on a reload, or, unless it is locked, on a key that does not continue it.
+.IP \(bu 2
+While a synchronous command runs,
+.B sxhkd
+handles nothing at all and the keyboard is frozen.
+Here keys keep working and only the commands of later hotkeys wait, at most 32 of them, for at most 10 seconds.
+.IP \(bu 2
+A replayed release binding
+.RB ( \(ti@ )
+does not pass the release on.
+.IP \(bu 2
+For the same modifiers and button, an sxhkdrc button binding wins over the pointer actions; on X11 whichever of
+.B bspwm
+and
+.B sxhkd
+grabs the combination first keeps it.
+.IP \(bu 2
+Only a mouse wheel turns into
+.B button4
+to
+.BR button7 ,
+not touchpad scrolling, and not the wheel of a pointer driven by a program
+.RB ( zwlr_virtual_pointer_v1 ,
+which can still press buttons).
+.IP \(bu 2
+A held release
+.RB ( @ )
+binding runs once, when the key is really released.
+.IP \(bu 2
+Simple
+.B bspc
+commands run inside the compositor.
+.IP \(bu 2
+With several layouts, keys also match by their symbol in the first layout or in a layout where they type ASCII.
+.IP \(bu 2
+Gesture and switch bindings are new.
+.IP \(bu 2
+Ctrl+Alt+Shift+Escape (quit) and Ctrl+Alt+F1 to F12 (VT switch) are taken before
+.I sxhkdrc
+sees them.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/sxhkd/sxhkdrc
+The hotkey file.
+.TP
+.I \(ti/.config/sxhkd/sxhkdrc
+Used when
+.B XDG_CONFIG_HOME
+is unset.
+.SH EXAMPLES
+.EX
+# terminal and launcher
+super + Return
+    alacritty
+super + space
+    rofi \-show drun
+
+# reload hotkeys
+super + Escape
+    pkill \-USR1 \-x bspwm\-rs
+
+# quit or reload bspwm\-rs
+super + alt + {q,r}
+    bspc {quit,wm \-r}
+
+# close or kill
+super + {_,shift + }w
+    bspc node \-{c,k}
+
+# state
+super + {t,shift + t,s,f}
+    bspc node \-t {tiled,pseudo_tiled,floating,fullscreen}
+
+# focus or swap in a direction
+super + {_,shift + }{h,j,k,l}
+    bspc node \-{f,s} {west,south,north,east}
+
+# desktops
+super + {_,shift + }{1\-9,0}
+    bspc {desktop \-f,node \-d} \(aq\(ha{1\-9,10}\(aq
+
+# monocle toggle (command cycling)
+super + m
+    bspc desktop \-l {monocle,tiled}
+
+# media keys
+XF86Audio{Raise,Lower}Volume
+    wpctl set\-volume @DEFAULT_SINK@ 5%{+,\-}
+
+# 3-finger swipe: next or previous desktop on this monitor
+gesture:swipe:3:{left,right}
+    bspc desktop \-f {next,prev}.local
+
+# 4-finger pinch in: toggle fullscreen
+gesture:pinch:4:in
+    bspc node \-t \(tifullscreen
+
+# lid: internal panel off and on
+switch:lid:{on,off}
+    wlopm \-\-{off,on} eDP\-1
+.EE
+.PP
+Touchpad settings go in
+.IR bspwmrc ,
+not here:
+.PP
+.EX
+bspc input touchpad \-\-tap on \-\-natural\-scroll on \-\-dwt on
+.EE
+.SH SEE ALSO
+.BR bspwm\-rs (1),
+.BR bspc\-rs (1),
+.BR sxhkd (1)

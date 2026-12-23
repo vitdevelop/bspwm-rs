@@ -15,7 +15,10 @@ libc = "0.2"
 bsp-core = { path = "../bsp-core" }
 bsp-ipc = { path = "../bsp-ipc" }
 bsp-hotkeys = { path = "../bsp-hotkeys" }
-smithay = { version = "0.7", default-features = false, features = [
+# Pinned to a commit of the development branch (`docs/design.md`): the last
+# release, 0.7, publishes a wrong `_NET_ACTIVE_WINDOW` that breaks games in
+# Wine 11 (`crate::xwayland`). `smithay-drm-extras` below must name the same commit.
+smithay = { git = "https://github.com/Smithay/smithay", rev = "907cdaa774f9d7d62a2767a4de98bd4c6780df12", default-features = false, features = [
     "wayland_frontend",
     "desktop",
     "renderer_gl",
@@ -39,10 +42,10 @@ wayland-protocols-wlr = { version = "0.3", features = ["server"] }
 # Reads a panel's `_NET_WM_STRUT_PARTIAL` and counts the X clients (`res`) from
 # Xwayland (`crate::xwayland`); the same version Smithay's own X11 window
 # manager uses.
-x11rb = { version = "0.13", features = ["res"] }
+x11rb = { version = "0.14", features = ["res"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-xkbcommon = "0.8"
+xkbcommon = "0.9"
 # Decodes the xcursor theme's default cursor (`crate::cursor`); already in
 # the tree via smithay.
 xcursor = "0.3"
@@ -57,7 +60,7 @@ xcursor = "0.3"
 # *name*, e.g. `HDMI-A-1`, not its make/model) — this system's installed
 # `libdisplay-info` (0.3.0) is newer than that feature's own dependency
 # will accept (`< 0.3.0`) anyway, so enabling it would fail to build.
-smithay-drm-extras = { version = "0.1", optional = true, default-features = false }
+smithay-drm-extras = { git = "https://github.com/Smithay/smithay", rev = "907cdaa774f9d7d62a2767a4de98bd4c6780df12", optional = true, default-features = false }
 # Raw DRM ioctls the `drm` crate wraps too narrowly: creating a property
 # blob of runtime size (the gamma LUT, `crate::gamma`). Same version `drm` uses.
 drm-ffi = { version = "0.9", optional = true }
@@ -86,12 +89,11 @@ nested = ["smithay/backend_winit"]
 # (`docs/design.md` roadmap) — mutually exclusive with `nested` for now
 # (`main.rs`'s `compile_error!`): `real` has its own `State<DrmData>`,
 # and nothing yet needs both backends compiled into the same binary.
+# DRM leasing (`crate::drm_lease`) and explicit sync
+# (`crate::explicit_sync`) come with `smithay/backend_drm`.
 # Deliberately *not* included, unlike Smithay's own anvil reference
-# compositor (`docs/bsp-compositor.md` Hardware backend progress for the full
-# reasoning): DRM leasing (`backend_drm_lease`/`wayland_drm_lease`, VR
-# headset passthrough), explicit sync (`wayland_drm_syncobj`), and
-# Vulkan (`backend_vulkan`, anvil's optional renderer, this project
-# already has one via `renderer_gl`).
+# compositor: Vulkan (`backend_vulkan`, anvil's optional renderer, this
+# project already has one via `renderer_gl`).
 real = [
     "dep:smithay-drm-extras",
     "dep:drm-ffi",

@@ -97,7 +97,7 @@ pub fn create<Bd: Backend + 'static>(state: &mut State<Bd>, mode: Option<OutputM
     let wl_mode = WlMode { size: (requested.width, requested.height).into(), refresh: requested.refresh_mhz };
     let output = Output::new(
         name.clone(),
-        PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "bspwm-rs".into(), model: "Virtual".into() },
+        PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "bspwm-rs".into(), model: "Virtual".into(), serial_number: "Unknown".into() },
     );
     let global = output.create_global::<State<Bd>>(&state.display_handle);
     let x = state.space.outputs().fold(0, |acc, o| acc + state.space.output_geometry(o).map_or(0, |g| g.size.w));
@@ -124,6 +124,8 @@ pub fn create<Bd: Backend + 'static>(state: &mut State<Bd>, mode: Option<OutputM
         scale: 1.0,
         position: (position.x, position.y),
         transform: Default::default(),
+        vrr_capable: false,
+        vrr: false,
     });
     tracing::info!(name, ?requested, "virtual output created");
     start_frame_timer(state);

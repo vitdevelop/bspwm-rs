@@ -31,19 +31,22 @@
 //! (`docs/bsp-hotkeys.md`). A deliberate, documented deviation, not a
 //! guess.
 //!
-//! Not implemented: `focus_follows_pointer`, `pointer_follows_focus`,
-//! `pointer_follows_monitor` (hover-based automatic focus/warping — a
-//! separate bspwm feature from the click/drag bindings this module
-//! covers); `grab_pointer()`'s "click on empty monitor background
+//! `focus_follows_pointer`, `pointer_follows_focus` and
+//! `pointer_follows_monitor` (hover focus and pointer warping, a separate
+//! bspwm feature from the click/drag bindings this module covers) live in
+//! `crate::input` (`focus_follows_pointer`, `warp_pointer_for_focus`).
+//! A drag-resize honours size hints like any other resize: the window is
+//! shown at `bsp_core::node::Client::shown_rectangle`, which applies them
+//! when `honor_size_hints` says so.
+//!
+//! Not implemented: `grab_pointer()`'s "click on empty monitor background
 //! switches monitor focus" case (only a window actually under the
 //! pointer resolves here); cross-monitor transfer on a floating drag
-//! (same gap as `bsp_core::tree::Tree::move_floating`, `docs/bsp-core.md`);
-//! and ICCCM/`xdg_toplevel` size hints during a drag-resize (no such
-//! hints are tracked anywhere in this build yet).
+//! (same gap as `bsp_core::tree::Tree::move_floating`, `docs/bsp-core.md`).
 
 use std::collections::HashSet;
 
-use smithay::backend::input::ButtonState;
+use smithay::backend::input::{ButtonState, InputTime};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
     GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
@@ -332,7 +335,7 @@ fn format_click_to_focus(c: ClickToFocus) -> String {
 /// [`canonicalize_modifier`], `on_button_press`'s equivalent of
 /// `crate::hotkeys::canonicalize_virtual_modifiers`).
 fn cleaned_modifiers<Bd: Backend + 'static>(state: &mut State<Bd>) -> HashSet<Modifier> {
-    let Some(mods) = state.seat.get_keyboard().map(|k| k.modifier_state()) else {
+    let Some(mods) = crate::virtual_keyboard::seat_modifiers(state) else {
         return HashSet::new();
     };
     let mut set = HashSet::new();
@@ -366,10 +369,8 @@ fn cleaned_modifiers<Bd: Backend + 'static>(state: &mut State<Bd>) -> HashSet<Mo
 /// explains why this can't just be a fixed alias like the other three.
 /// Unlike that function, this one re-resolves on every press rather
 /// than once at load time: `pointer_settings.modifier` is a single
-/// value, not a whole chord list to rewrite in place, and re-querying
-/// it costs one more `mod_get_index` lookup on top of the
-/// `with_xkb_state` call `cleaned_modifiers` already makes for every
-/// press regardless — not a new cost category.
+/// value, not a whole chord list to rewrite in place, and a button press
+/// is rare enough for one keymap query.
 ///
 /// `None` if `modifier` is `Hyper`/`Meta` and the live keymap doesn't
 /// define that virtual modifier at all: it then can never be held,
@@ -379,15 +380,8 @@ fn canonicalize_modifier<Bd: Backend + 'static>(
     modifier: Modifier,
 ) -> Option<Modifier> {
     match modifier {
-        Modifier::Hyper | Modifier::Meta => {
-            let name = if modifier == Modifier::Hyper {
-                "Hyper"
-            } else {
-                "Meta"
-            };
-            let keyboard = state.seat.get_keyboard()?;
-            keyboard.with_xkb_state(state, |ctx| crate::hotkeys::real_bit_for(ctx.xkb(), name))
-        }
+        Modifier::Hyper => crate::virtual_keyboard::seat_hyper_meta(state).0,
+        Modifier::Meta => crate::virtual_keyboard::seat_hyper_meta(state).1,
         other => Some(other.canonical()),
     }
 }
@@ -417,7 +411,7 @@ pub fn on_button_press<Bd: Backend + 'static>(
     state: &mut State<Bd>,
     button: u32,
     serial: Serial,
-    time: u32,
+    time: InputTime,
 ) -> bool {
     if state.pointer.is_grabbed() {
         return true;
@@ -491,7 +485,7 @@ fn begin_action<Bd: Backend + 'static>(
     action: PointerAction,
     button: u32,
     serial: Serial,
-    time: u32,
+    time: InputTime,
 ) {
     let location = state.pointer.current_location();
     let Some((mi, di, node)) = crate::input::window_under(state, location)
@@ -542,7 +536,7 @@ fn begin_action<Bd: Backend + 'static>(
         action,
         handle,
         last_location: location,
-        last_time: time,
+        last_time: time.millis(),
     };
     let pointer = state.pointer.clone();
     pointer.set_grab(state, grab, serial, Focus::Clear);
@@ -760,11 +754,11 @@ impl<Bd: Backend + 'static> PointerGrab<State<Bd>> for DragGrab<Bd> {
         // again, and then from where the pointer is by that time.
         if data.wm.monitors[self.monitor].focused != Some(self.desktop) {
             self.last_location = event.location;
-            self.last_time = event.time;
+            self.last_time = event.time.millis();
             return;
         }
 
-        let dt = event.time.saturating_sub(self.last_time);
+        let dt = event.time.millis().saturating_sub(self.last_time);
         if dt < data.pointer_settings.motion_interval {
             return;
         }
@@ -773,7 +767,7 @@ impl<Bd: Backend + 'static> PointerGrab<State<Bd>> for DragGrab<Bd> {
         if dx == 0 && dy == 0 {
             return;
         }
-        self.last_time = event.time;
+        self.last_time = event.time.millis();
         self.last_location = event.location;
 
         match self.action {

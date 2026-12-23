@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use smithay::input::keyboard::KeyboardGrab;
 use smithay::input::Seat;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
@@ -19,6 +20,7 @@ use smithay::wayland::keyboard_shortcuts_inhibit::{
 };
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
+use smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrab;
 use smithay::wayland::xdg_activation::{XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData};
 use bsp_core::id::WindowId;
 use wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
@@ -27,18 +29,24 @@ use wayland_protocols_wlr::output_management::v1::server::zwlr_output_manager_v1
 use wayland_protocols_wlr::virtual_pointer::v1::server::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use wayland_protocols::ext::workspace::v1::server::ext_workspace_manager_v1::ExtWorkspaceManagerV1;
 use wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
+use smithay::input::dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source};
+use smithay::input::pointer::Focus;
+use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, Serial};
 use smithay::reexports::wayland_server::{Resource, DisplayHandle};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
 use smithay::wayland::selection::data_device::{
-    set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+    set_data_device_focus, DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler,
 };
 use smithay::wayland::selection::primary_selection::{
     set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
 };
 use smithay::wayland::selection::wlr_data_control::{DataControlHandler, DataControlState};
-use smithay::{delegate_data_control, delegate_data_device, delegate_primary_selection};
+use smithay::wayland::selection::ext_data_control::{
+    DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
+};
 
 use crate::state::{Backend, State};
 
@@ -50,6 +58,9 @@ pub struct Protocols<Bd: Backend + 'static> {
     pub primary_selection: PrimarySelectionState,
     /// `zwlr_data_control_manager_v1`: clipboard managers and `wl-copy`/`wl-paste`.
     pub data_control: DataControlState,
+    /// `ext_data_control_manager_v1`: the standard twin of the wlr protocol
+    /// (newer `wl-clipboard`, clipboard managers), same sandbox filter.
+    pub ext_data_control: ExtDataControlState,
     /// The `zwlr_foreign_toplevel_manager_v1` global.
     pub _taskbar_global: smithay::reexports::wayland_server::backend::GlobalId,
     /// The `zwlr_virtual_pointer_manager_v1` global (`crate::virtual_pointer`).
@@ -79,6 +90,8 @@ pub struct Protocols<Bd: Backend + 'static> {
     pub shortcut_inhibitors: Vec<KeyboardShortcutsInhibitor>,
     /// `zwp_virtual_keyboard_manager_v1`: on-screen keyboards, `wtype`.
     pub _virtual_keyboard: VirtualKeyboardManagerState,
+    /// Which of them last typed, and the seat's own keymap to go back to.
+    pub virtual_keyboards: crate::virtual_keyboard::VirtualKeyboards,
     /// `wp_cursor_shape_manager_v1`: named cursors without a cursor surface.
     pub _cursor_shape: CursorShapeManagerState,
     /// `wp_viewporter`: client-side scaling and cropping.
@@ -111,6 +124,8 @@ pub struct Protocols<Bd: Backend + 'static> {
     pub _security_context: smithay::wayland::security_context::SecurityContextState,
     /// `wp_tearing_control_manager_v1` (`crate::tearing`).
     pub _tearing_global: smithay::reexports::wayland_server::backend::GlobalId,
+    /// `wp_pointer_warp_v1` (`crate::pointer_warp`).
+    pub _pointer_warp_global: smithay::reexports::wayland_server::backend::GlobalId,
     /// `zwp_text_input_manager_v3`: applications' text fields.
     pub _text_input: smithay::wayland::text_input::TextInputManagerState,
     /// `zwp_input_method_manager_v2`: input method engines (fcitx5, ibus).
@@ -155,10 +170,13 @@ impl<Bd: Backend + 'static> Protocols<Bd> {
     pub fn new(display: &DisplayHandle, handle: LoopHandle<'static, State<Bd>>) -> Self {
         let primary_selection = PrimarySelectionState::new::<State<Bd>>(display);
         let data_control = DataControlState::new::<State<Bd>, _>(display, Some(&primary_selection), crate::state::is_privileged);
+        let ext_data_control =
+            ExtDataControlState::new::<State<Bd>, _>(display, Some(&primary_selection), crate::state::is_privileged);
         Self {
             data_device: DataDeviceState::new::<State<Bd>>(display),
             primary_selection,
             data_control,
+            ext_data_control,
             _taskbar_global: display.create_global::<State<Bd>, ZwlrForeignToplevelManagerV1, _>(3, ()),
             layer_shell: WlrLayerShellState::new_with_filter::<State<Bd>, _>(display, crate::state::is_privileged),
             activation: XdgActivationState::new::<State<Bd>>(display),
@@ -168,6 +186,7 @@ impl<Bd: Backend + 'static> Protocols<Bd> {
             shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<State<Bd>>(display),
             shortcut_inhibitors: Vec::new(),
             _virtual_keyboard: VirtualKeyboardManagerState::new::<State<Bd>, _>(display, crate::state::is_privileged),
+            virtual_keyboards: crate::virtual_keyboard::VirtualKeyboards::default(),
             _cursor_shape: CursorShapeManagerState::new::<State<Bd>>(display),
             _viewporter: ViewporterState::new::<State<Bd>>(display),
             foreign_toplevels: ForeignToplevelListState::new_with_filter::<State<Bd>>(display, crate::state::is_privileged),
@@ -187,6 +206,8 @@ impl<Bd: Backend + 'static> Protocols<Bd> {
             // CLOCK_MONOTONIC (1), the clock the DRM backend timestamps with.
             _presentation: smithay::wayland::presentation::PresentationState::new::<State<Bd>>(display, 1),
             _tearing_global: display.create_global::<State<Bd>, wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_manager_v1::WpTearingControlManagerV1, _>(1, ()),
+            _pointer_warp_global: display
+                .create_global::<State<Bd>, wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1::WpPointerWarpV1, _>(1, ()),
             _text_input: smithay::wayland::text_input::TextInputManagerState::new::<State<Bd>>(display),
             _input_method: smithay::wayland::input_method::InputMethodManagerState::new::<State<Bd>, _>(display, crate::state::is_privileged),
             _session_lock_manager: smithay::wayland::session_lock::SessionLockManagerState::new::<State<Bd>, _>(display, crate::state::is_privileged),
@@ -227,38 +248,67 @@ pub fn keyboard_focus_changed<Bd: Backend + 'static>(state: &State<Bd>, seat: &S
 }
 
 impl<Bd: Backend + 'static> DataDeviceHandler for State<Bd> {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.protocols.data_device
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.protocols.data_device
     }
 }
-impl<Bd: Backend + 'static> ClientDndGrabHandler for State<Bd> {
-    // Both run inside Smithay's DnD pointer grab.
-    fn started(&mut self, source: Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>, _icon: Option<WlSurface>, _seat: Seat<Self>) {
+impl<Bd: Backend + 'static> WaylandDndGrabHandler for State<Bd> {
+    /// A client starts a drag; Smithay has checked its serial against the grab.
+    fn dnd_requested<S: Source>(&mut self, source: S, _icon: Option<WlSurface>, seat: Seat<Self>, serial: Serial, kind: GrabType) {
+        // `source` is the client's `wl_data_source`, or its surface for a drag
+        // without one (only the client itself can take that drop).
+        crate::toplevel_drag::drag_started(self, (&source as &dyn std::any::Any).downcast_ref::<WlDataSource>());
+        let dh = self.display_handle.clone();
+        match kind {
+            GrabType::Pointer => {
+                if let Some((pointer, start)) = seat.get_pointer().and_then(|p| p.grab_start_data().map(|start| (p, start))) {
+                    pointer.set_grab(self, DnDGrab::new_pointer(&dh, start, source, seat), serial, Focus::Keep);
+                    return;
+                }
+            }
+            GrabType::Touch => {
+                if let Some((touch, start)) = seat.get_touch().and_then(|t| t.grab_start_data().map(|start| (t, start))) {
+                    touch.set_grab(self, DnDGrab::new_touch(&dh, start, source, seat), serial);
+                    return;
+                }
+            }
+        }
+        // The grab ended in the meantime.
+        source.cancel();
+        crate::toplevel_drag::drag_ended(self);
+    }
+}
+impl<Bd: Backend + 'static> DndGrabHandler for State<Bd> {
+    fn dropped(&mut self, _target: Option<DndTarget<'_, Self>>, _validated: bool, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        // Runs inside Smithay's DnD grab.
         let _guard = crate::pointer_action::GrabGuard::enter();
-        crate::toplevel_drag::drag_started(self, source.as_ref());
+        crate::toplevel_drag::drag_ended(self);
     }
 
-    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+    /// The grab was replaced or removed without a drop.
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
         let _guard = crate::pointer_action::GrabGuard::enter();
         crate::toplevel_drag::drag_ended(self);
     }
 }
-impl<Bd: Backend + 'static> ServerDndGrabHandler for State<Bd> {}
-delegate_data_device!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> PrimarySelectionHandler for State<Bd> {
-    fn primary_selection_state(&self) -> &PrimarySelectionState {
-        &self.protocols.primary_selection
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.protocols.primary_selection
     }
 }
-delegate_primary_selection!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> DataControlHandler for State<Bd> {
-    fn data_control_state(&self) -> &DataControlState {
-        &self.protocols.data_control
+    fn data_control_state(&mut self) -> &mut DataControlState {
+        &mut self.protocols.data_control
     }
 }
-delegate_data_control!(@<Bd: Backend + 'static> State<Bd>);
+
+impl<Bd: Backend + 'static> ExtDataControlHandler for State<Bd> {
+    fn data_control_state(&mut self) -> &mut ExtDataControlState {
+        &mut self.protocols.ext_data_control
+    }
+}
 
 // --- xdg-activation --------------------------------------------------------
 
@@ -336,7 +386,6 @@ impl<Bd: Backend + 'static> XdgActivationHandler for State<Bd> {
         self.backend_data.queue_redraw();
     }
 }
-smithay::delegate_xdg_activation!(@<Bd: Backend + 'static> State<Bd>);
 
 // --- idle ------------------------------------------------------------------
 
@@ -345,7 +394,6 @@ impl<Bd: Backend + 'static> IdleNotifierHandler for State<Bd> {
         &mut self.protocols.idle_notifier
     }
 }
-smithay::delegate_idle_notify!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> IdleInhibitHandler for State<Bd> {
     fn inhibit(&mut self, surface: WlSurface) {
@@ -359,7 +407,6 @@ impl<Bd: Backend + 'static> IdleInhibitHandler for State<Bd> {
         self.protocols.idle_notifier.set_is_inhibited(inhibited);
     }
 }
-smithay::delegate_idle_inhibit!(@<Bd: Backend + 'static> State<Bd>);
 
 /// Drops idle inhibitors whose surface is gone and updates the idle
 /// notifier. Smithay's `uninhibit` fires only when a client explicitly
@@ -412,16 +459,24 @@ impl<Bd: Backend + 'static> KeyboardShortcutsInhibitHandler for State<Bd> {
             .retain(|i| i.wl_surface() != inhibitor.wl_surface());
     }
 }
-smithay::delegate_keyboard_shortcuts_inhibit!(@<Bd: Backend + 'static> State<Bd>);
+
+/// Whether an X11 client holds the keyboard (`XGrabKeyboard`, passed on
+/// through `zwp_xwayland_keyboard_grab_v1`). An input method's grab
+/// (`zwp_input_method_v2.grab_keyboard`, fcitx5 in a text field) is not one: it
+/// only wants what would be typed. Nor is a destroyed X11 grab, which stays set
+/// until the next key reaches it.
+pub fn x11_keyboard_grab<Bd: Backend + 'static>(state: &State<Bd>) -> bool {
+    let x11 = |grab: &dyn KeyboardGrab<State<Bd>>| {
+        grab.downcast_ref::<XWaylandKeyboardGrab<State<Bd>>>().is_some_and(|x11| x11.grab().is_alive())
+    };
+    state.seat.get_keyboard().and_then(|k| k.with_grab(|_, grab| x11(grab))).unwrap_or(false)
+}
 
 /// Whether the focused surface asked for compositor shortcuts to be
 /// suspended, so sxhkdrc bindings must not fire.
 pub fn shortcuts_inhibited<Bd: Backend + 'static>(state: &State<Bd>) -> bool {
-    // An X11 client holds an active keyboard grab (`XGrabKeyboard`, passed on
-    // through `zwp_xwayland_keyboard_grab_v1`): as under X, it wins over the
-    // window manager's own key bindings. It is the only keyboard grab this
-    // compositor ever sets.
-    if state.seat.get_keyboard().is_some_and(|k| k.is_grabbed()) {
+    // As under X, such a grab wins over the window manager's own key bindings.
+    if x11_keyboard_grab(state) {
         return true;
     }
     let Some(focus) = state
@@ -441,12 +496,11 @@ pub fn shortcuts_inhibited<Bd: Backend + 'static>(state: &State<Bd>) -> bool {
 
 // --- virtual keyboard, cursor shape, viewporter ----------------------------
 
-smithay::delegate_virtual_keyboard_manager!(@<Bd: Backend + 'static> State<Bd>);
 // `wp_cursor_shape` also covers graphics-tablet tools, so it needs this
 // handler; no tablet is supported yet, so a tool's cursor is ignored.
-impl<Bd: Backend + 'static> smithay::wayland::tablet_manager::TabletSeatHandler for State<Bd> {}
-smithay::delegate_cursor_shape!(@<Bd: Backend + 'static> State<Bd>);
-smithay::delegate_viewporter!(@<Bd: Backend + 'static> State<Bd>);
+impl<Bd: Backend + 'static> smithay::input::tablet::TabletSeatHandler for State<Bd> {
+    type ToolFocus = WlSurface;
+}
 
 // --- foreign toplevel list ---------------------------------------------------
 
@@ -455,7 +509,6 @@ impl<Bd: Backend + 'static> ForeignToplevelListHandler for State<Bd> {
         &mut self.protocols.foreign_toplevels
     }
 }
-smithay::delegate_foreign_toplevel_list!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> State<Bd> {
     /// Announces a newly mapped window to `ext-foreign-toplevel-list`
@@ -523,8 +576,11 @@ impl<Bd: Backend + 'static> smithay::wayland::shell::xdg::decoration::XdgDecorat
     fn unset_mode(&mut self, toplevel: smithay::wayland::shell::xdg::ToplevelSurface) {
         force_server_side(&toplevel);
     }
+
+    /// The client goes back to drawing its own decorations. Nothing to undo: the
+    /// border is drawn either way.
+    fn decoration_destroyed(&mut self, _toplevel: smithay::wayland::shell::xdg::ToplevelSurface) {}
 }
-smithay::delegate_xdg_decoration!(@<Bd: Backend + 'static> State<Bd>);
 
 fn force_server_side(toplevel: &smithay::wayland::shell::xdg::ToplevelSurface) {
     use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
@@ -547,7 +603,6 @@ impl<Bd: Backend + 'static> smithay::wayland::fractional_scale::FractionalScaleH
         update_fractional_scales(self);
     }
 }
-smithay::delegate_fractional_scale!(@<Bd: Backend + 'static> State<Bd>);
 
 /// Sends every window and layer surface the scale of the output it is on
 /// (deduplicated by Smithay, so calling it after any change is cheap).
@@ -574,8 +629,6 @@ pub fn update_fractional_scales<Bd: Backend + 'static>(state: &State<Bd>) {
     }
 }
 
-smithay::delegate_single_pixel_buffer!(@<Bd: Backend + 'static> State<Bd>);
-smithay::delegate_content_type!(@<Bd: Backend + 'static> State<Bd>);
 
 // --- security context -------------------------------------------------------
 
@@ -610,7 +663,6 @@ impl<Bd: Backend + 'static> smithay::wayland::security_context::SecurityContextH
         }
     }
 }
-smithay::delegate_security_context!(@<Bd: Backend + 'static> State<Bd>);
 
 // --- text input / input method -----------------------------------------------
 
@@ -619,6 +671,8 @@ smithay::delegate_security_context!(@<Bd: Backend + 'static> State<Bd>);
 /// candidate popup is tracked as a popup of the focused window, so it is
 /// drawn and positioned with the window's other popups. Only privileged
 /// (not sandboxed) clients may be an input method.
+impl<Bd: Backend + 'static> smithay::wayland::text_input::TextInputActivation for State<Bd> {}
+
 impl<Bd: Backend + 'static> smithay::wayland::input_method::InputMethodHandler for State<Bd> {
     fn new_popup(&mut self, surface: smithay::wayland::input_method::PopupSurface) {
         if let Err(err) = self.popups.track_popup(smithay::desktop::PopupKind::from(surface)) {
@@ -640,10 +694,7 @@ impl<Bd: Backend + 'static> smithay::wayland::input_method::InputMethodHandler f
             .unwrap_or_default()
     }
 }
-smithay::delegate_input_method_manager!(@<Bd: Backend + 'static> State<Bd>);
-smithay::delegate_text_input_manager!(@<Bd: Backend + 'static> State<Bd>);
 
-smithay::delegate_presentation!(@<Bd: Backend + 'static> State<Bd>);
 
 #[cfg(test)]
 mod wire_str_tests {

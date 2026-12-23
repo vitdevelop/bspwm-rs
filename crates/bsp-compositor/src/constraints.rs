@@ -12,6 +12,7 @@
 //! bspwm has nothing like it (an X11 client grabs the pointer itself,
 //! `XGrabPointer`), so this is the Wayland-mandated protocol form.
 
+use smithay::backend::input::InputTime;
 use smithay::input::pointer::{MotionEvent, PointerHandle, RelativeMotionEvent};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
@@ -43,9 +44,9 @@ fn origin_of<Bd: Backend + 'static>(state: &State<Bd>, surface: &WlSurface, loca
 
 impl<Bd: Backend + 'static> PointerConstraintsHandler for State<Bd> {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        tracing::debug!(focused = pointer.current_focus().as_ref() == Some(surface), "pointer constraint created");
+        tracing::debug!(focused = pointer.current_focus().as_deref() == Some(surface), "pointer constraint created");
         // Active at once if the surface already has pointer focus.
-        if pointer.current_focus().as_ref() == Some(surface) {
+        if pointer.current_focus().as_deref() == Some(surface) {
             let location = pointer.current_location();
             let origin = origin_of(self, surface, location);
             let activated = with_pointer_constraint(surface, pointer, |constraint| {
@@ -86,14 +87,12 @@ impl<Bd: Backend + 'static> PointerConstraintsHandler for State<Bd> {
         pointer.set_location((loc - window.geometry().loc).to_f64() + hint);
     }
 }
-smithay::delegate_pointer_constraints!(@<Bd: Backend + 'static> State<Bd>);
-smithay::delegate_relative_pointer!(@<Bd: Backend + 'static> State<Bd>);
 
 /// Activates the focused surface's constraint and releases the previous
 /// one's — call after anything that can change pointer focus.
 pub fn update<Bd: Backend + 'static>(state: &mut State<Bd>) {
     let pointer = state.pointer.clone();
-    let focus = pointer.current_focus();
+    let focus = pointer.current_focus().map(WlSurface::from);
     if state.protocols.constrained != focus {
         if let Some(old) = state.protocols.constrained.take() {
             with_pointer_constraint(&old, &pointer, |constraint| {
@@ -128,6 +127,41 @@ pub fn update<Bd: Backend + 'static>(state: &mut State<Bd>) {
     }
 }
 
+/// The pointer's focused surface, when its constraint is an active lock. For
+/// `pointer_warp`: under a lock the pointer may not send `motion` or change
+/// focus, so a warp only sets the location, as
+/// `PointerConstraintsHandler::cursor_position_hint` does.
+pub fn locked_surface<Bd: Backend + 'static>(state: &State<Bd>) -> Option<WlSurface> {
+    let pointer = state.pointer.clone();
+    let focus = WlSurface::from(pointer.current_focus()?);
+    let locked = with_pointer_constraint(&focus, &pointer, |constraint| {
+        constraint.is_some_and(|c| c.is_active() && matches!(&*c, PointerConstraint::Locked(_)))
+    });
+    locked.then_some(focus)
+}
+
+/// Whether the pointer may be put at global `location` without leaving an
+/// active confinement of its focused surface: over that surface and inside the
+/// constraint's region. `true` without an active confinement (an active lock
+/// is [`locked_surface`]'s business). For `pointer_warp`: a warp outside the
+/// region would leave the pointer where [`relative_motion`] refuses every
+/// later move, stuck.
+pub fn within_confinement<Bd: Backend + 'static>(state: &State<Bd>, location: Point<f64, Logical>) -> bool {
+    let pointer = state.pointer.clone();
+    let Some(focus) = pointer.current_focus().map(WlSurface::from) else { return true };
+    let confined = with_pointer_constraint(&focus, &pointer, |constraint| {
+        constraint.is_some_and(|c| c.is_active() && matches!(&*c, PointerConstraint::Confined(_)))
+    });
+    if !confined {
+        return true;
+    }
+    if crate::layers::surface_under(state, location).map(|(s, _)| s).as_ref() != Some(&focus) {
+        return false;
+    }
+    let origin = origin_of(state, &focus, location);
+    with_pointer_constraint(&focus, &pointer, |constraint| constraint.is_some_and(|c| region_contains(&c, origin, location)))
+}
+
 /// Moves the pointer by a relative `delta` (a real mouse, or a virtual
 /// pointer's `motion`), honouring an active lock or confinement, and sends
 /// the client `relative_motion`. Also used to keep the pointer inside the
@@ -136,11 +170,10 @@ pub fn relative_motion<Bd: Backend + 'static>(
     state: &mut State<Bd>,
     delta: Point<f64, Logical>,
     delta_unaccel: Point<f64, Logical>,
-    utime: u64,
-    time: u32,
+    time: InputTime,
 ) {
     let pointer = state.pointer.clone();
-    let mut focus = pointer.current_focus();
+    let mut focus = pointer.current_focus().map(WlSurface::from);
     // The focused surface can be gone from under the pointer without a motion
     // event (its desktop was switched away, the window closed): its lock must
     // not freeze the pointer for whatever is shown now.
@@ -180,6 +213,7 @@ pub fn relative_motion<Bd: Backend + 'static>(
         location = current;
         under = crate::layers::surface_under(state, location);
     }
+    let under = crate::focus::pointer_focus(state, under);
     pointer.motion(
         state,
         under.clone(),
@@ -197,7 +231,7 @@ pub fn relative_motion<Bd: Backend + 'static>(
         &RelativeMotionEvent {
             delta,
             delta_unaccel,
-            utime,
+            time,
         },
     );
     pointer.frame(state);

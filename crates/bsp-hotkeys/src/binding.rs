@@ -120,10 +120,29 @@ impl Modifier {
             other => other,
         }
     }
+
+    /// Whether this is one of the lock modifiers sxhkd removes from every
+    /// event before matching: `lock` (Caps Lock, sxhkd's fixed `caps_lock =
+    /// XCB_MOD_MASK_LOCK`) and `mod2` (Num Lock: sxhkd's `num_lock` is
+    /// `modfield_from_keysym(Num_Lock)`, which is Mod2 on every stock xkb
+    /// keymap, `modifier_map Mod2 { <NMLK> }`; Smithay reads its own
+    /// `ModifiersState::num_lock` from the real modifier named `Mod2`).
+    /// Scroll Lock, sxhkd's third lock field, has no modifier on stock
+    /// keymaps, so nothing stands for it here.
+    ///
+    /// sxhkd: `src/parse.c` `get_lock_fields()`, used by `src/sxhkd.c`
+    /// `key_button_event()`'s `modfield &= ~lockfield & MOD_STATE_FIELD`.
+    /// A chord that names one of these never fires
+    /// (`crate::matcher`'s `modifiers_match`).
+    #[must_use]
+    pub fn is_lock(self) -> bool {
+        matches!(self, Modifier::Lock | Modifier::Mod2)
+    }
 }
 
-/// What a chord fires on: a key, or (`docs/bsp-hotkeys.md`'s "Pointer
-/// bindings" scope item, not wired up anywhere yet) a pointer button.
+/// What a chord fires on: a key, or a pointer button (`buttonN`, X11
+/// numbering: 1 left, 2 middle, 3 right, 4–7 the wheel, 8 and up the
+/// side buttons; `crate::route::x11_button` maps evdev codes to it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     /// A keysym, resolved by name via `xkbcommon`.
@@ -148,7 +167,9 @@ pub struct Chord {
     pub key: Option<Key>,
     /// `@`-prefixed: fires on release rather than press.
     pub on_release: bool,
-    /// `~`-prefixed: replays the event to the client afterward.
+    /// `~`-prefixed: the event also goes to the focused client, as well as
+    /// running the command ([`crate::matcher::Fed::replay`],
+    /// [`crate::route::press_route`]).
     pub replay: bool,
     /// Whether a `:` (rather than `;`) followed this chord, keeping
     /// the chain grabbed open past it (bspwm: `GRP_SEP`, detected via
@@ -293,6 +314,23 @@ mod tests {
         assert_eq!(Modifier::Alt.canonical(), Modifier::Mod1);
         assert_eq!(Modifier::Super.canonical(), Modifier::Mod4);
         assert_eq!(Modifier::ModeSwitch.canonical(), Modifier::Mod5);
+    }
+
+    #[test]
+    fn only_lock_and_mod2_are_lock_modifiers() {
+        assert!(Modifier::Lock.is_lock());
+        assert!(Modifier::Mod2.is_lock());
+        for m in [Modifier::Shift, Modifier::Control, Modifier::Alt, Modifier::Mod1, Modifier::Mod3, Modifier::Mod4, Modifier::Mod5, Modifier::Any] {
+            assert!(!m.is_lock(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn button_names_parse_as_sxhkd_does() {
+        // `parse_button()`: `sscanf(name, "button%hhu", ...)`, any u8.
+        assert_eq!(parse_chain("button24").unwrap()[0].key, Some(Key::Button(24)));
+        assert_eq!(parse_chain("~@button3").unwrap()[0], Chord { modifiers: vec![], key: Some(Key::Button(3)), on_release: true, replay: true, lock_chain: false });
+        assert!(parse_chain("button256").is_err());
     }
 
     #[test]

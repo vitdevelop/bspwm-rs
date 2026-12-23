@@ -123,8 +123,9 @@ pub enum Command {
     /// (`docs/design.md`'s "Configuration beyond bspwm"). Same the hardware backend
     /// status as `Output` above.
     Input {
-        /// `"keyboard"` or a specific pointer/device name, or `None` to
-        /// list every known input device.
+        /// A device class (`keyboard`, `pointer`, `touchpad`, `touch`,
+        /// `tablet`) or a device name, or `None` to list every known
+        /// input device.
         device: Option<String>,
         /// Actions applied in order; empty with `device: Some(_)` means
         /// "report that device's current settings".
@@ -845,6 +846,9 @@ pub enum OutputAction {
     SetPosition(i32, i32),
     /// `-t`, `--transform NAME`: rotation and/or flip.
     SetTransform(OutputTransform),
+    /// `--vrr on|off`: variable refresh rate (adaptive sync). Only a DRM
+    /// output whose connector reports `vrr_capable` can turn it on.
+    SetVrr(bool),
     /// `-c`, `--create-headless [WIDTHxHEIGHT@HZ]`: add a virtual output with
     /// no display behind it (default `1920x1080@60`), named `HEADLESS-N`. Takes
     /// no output name. Something to capture or stream (`wayvnc`, a screen
@@ -945,8 +949,7 @@ fn parse_output_mode(s: &str) -> Option<OutputMode> {
 /// arguments reports that output's current settings; no arguments at
 /// all lists every known output. Flag letters (`-m`/`-s`/`-p`) are this
 /// project's own choice, matching the rest of this crate's dash-flag
-/// style — `docs/design.md`'s own `bspc output` example is illustrative
-/// prose, not a literal CLI spec.
+/// style (`docs/design.md`'s `bspc output` example uses them).
 pub fn parse_output(args: &[String]) -> Result<Command, ParseError> {
     let mut i = 0;
     let name = if !args.is_empty() && !args[0].starts_with('-') {
@@ -995,6 +998,11 @@ pub fn parse_output(args: &[String]) -> Result<Command, ParseError> {
                     .ok_or_else(|| ParseError::invalid_argument("output", flag, &raw))?;
                 OutputAction::SetTransform(transform)
             }
+            "--vrr" => {
+                let raw = take_str(args, &mut i, "output", flag)?;
+                let on = parse_bool(&raw).ok_or_else(|| ParseError::invalid_argument("output", flag, &raw))?;
+                OutputAction::SetVrr(on)
+            }
             "-c" | "--create-headless" => {
                 // The mode is optional: it is there if the next word is not a flag.
                 let mode = match args.get(i) {
@@ -1027,27 +1035,376 @@ pub fn parse_output(args: &[String]) -> Result<Command, ParseError> {
 /// One `bspc input` command. Not a bspwm command — see `Command::Input`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputAction {
-    /// `-r`, `--rate HZ DELAY_MS` (`xset r rate` replacement).
+    /// `-r`, `--rate`/`--repeat HZ DELAY_MS` (`xset r rate` replacement).
+    /// Seat-wide: only `keyboard` takes it.
     SetRepeat {
         /// Repeats per second.
         rate: i32,
         /// Milliseconds before the first repeat.
         delay: i32,
     },
-    /// `-a`, `--accel FACTOR` (`xinput` pointer-acceleration replacement).
-    SetAccel(f64),
+    /// A libinput device option (`xinput` replacement).
+    Set(InputOption),
+    /// One xkb keymap field (`setxkbmap` replacement). Only `keyboard`
+    /// takes it. An empty value means libxkbcommon's default.
+    SetXkb(XkbField, String),
 }
 
-/// Parses `input [<device> [COMMANDS]]`: `<device>` (`"keyboard"` or a
-/// specific device name) alone reports its current settings; no
-/// arguments at all lists every known input device.
+/// One libinput device option, with its value already checked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputOption {
+    /// `-a`, `--accel SPEED`: pointer acceleration, -1..1.
+    Accel(f64),
+    /// `--accel-profile flat|adaptive`.
+    AccelProfile(AccelProfile),
+    /// `--tap on|off`: tap to click.
+    Tap(bool),
+    /// `--tap-button-map lrm|lmr`: what 1/2/3-finger taps click.
+    TapButtonMap(TapButtonMap),
+    /// `--drag on|off`: tap and drag.
+    Drag(bool),
+    /// `--drag-lock on|off`: a drag survives lifting the finger briefly.
+    DragLock(bool),
+    /// `--natural-scroll on|off`: content follows the fingers.
+    NaturalScroll(bool),
+    /// `--dwt on|off`: disable the touchpad while typing.
+    Dwt(bool),
+    /// `--scroll-method two_finger|edge|on_button_down|none`.
+    ScrollMethod(ScrollMethod),
+    /// `--scroll-button BUTTON`: the button `on_button_down` scrolls with,
+    /// stored as its evdev code (0 = none).
+    ScrollButton(u32),
+    /// `--click-method button_areas|clickfinger|none`.
+    ClickMethod(ClickMethod),
+    /// `--left-handed on|off`: swaps the primary buttons.
+    LeftHanded(bool),
+    /// `--middle-emulation on|off`: left+right together click middle.
+    MiddleEmulation(bool),
+    /// `--events enabled|disabled|disabled_on_external_mouse`.
+    Events(SendEvents),
+    /// `--scroll-factor FACTOR`: multiplies scroll amounts, in the
+    /// compositor (not a libinput setting). 0 < FACTOR <= 100.
+    ScrollFactor(f64),
+}
+
+/// Which [`InputOption`] a value is, without the value: the key settings
+/// are stored under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InputOptionKind {
+    /// [`InputOption::Accel`].
+    Accel,
+    /// [`InputOption::AccelProfile`].
+    AccelProfile,
+    /// [`InputOption::Tap`].
+    Tap,
+    /// [`InputOption::TapButtonMap`].
+    TapButtonMap,
+    /// [`InputOption::Drag`].
+    Drag,
+    /// [`InputOption::DragLock`].
+    DragLock,
+    /// [`InputOption::NaturalScroll`].
+    NaturalScroll,
+    /// [`InputOption::Dwt`].
+    Dwt,
+    /// [`InputOption::ScrollMethod`].
+    ScrollMethod,
+    /// [`InputOption::ScrollButton`].
+    ScrollButton,
+    /// [`InputOption::ClickMethod`].
+    ClickMethod,
+    /// [`InputOption::LeftHanded`].
+    LeftHanded,
+    /// [`InputOption::MiddleEmulation`].
+    MiddleEmulation,
+    /// [`InputOption::Events`].
+    Events,
+    /// [`InputOption::ScrollFactor`].
+    ScrollFactor,
+}
+
+impl InputOptionKind {
+    /// Every option, in the order `bspc input DEVICE` prints them.
+    pub const ALL: [InputOptionKind; 15] = [
+        InputOptionKind::Accel,
+        InputOptionKind::AccelProfile,
+        InputOptionKind::Tap,
+        InputOptionKind::TapButtonMap,
+        InputOptionKind::Drag,
+        InputOptionKind::DragLock,
+        InputOptionKind::NaturalScroll,
+        InputOptionKind::Dwt,
+        InputOptionKind::ScrollMethod,
+        InputOptionKind::ScrollButton,
+        InputOptionKind::ClickMethod,
+        InputOptionKind::LeftHanded,
+        InputOptionKind::MiddleEmulation,
+        InputOptionKind::Events,
+        InputOptionKind::ScrollFactor,
+    ];
+
+    /// The long flag without its dashes (`natural-scroll`); also the key
+    /// `bspc input DEVICE` prints the value under.
+    pub fn name(self) -> &'static str {
+        match self {
+            InputOptionKind::Accel => "accel",
+            InputOptionKind::AccelProfile => "accel-profile",
+            InputOptionKind::Tap => "tap",
+            InputOptionKind::TapButtonMap => "tap-button-map",
+            InputOptionKind::Drag => "drag",
+            InputOptionKind::DragLock => "drag-lock",
+            InputOptionKind::NaturalScroll => "natural-scroll",
+            InputOptionKind::Dwt => "dwt",
+            InputOptionKind::ScrollMethod => "scroll-method",
+            InputOptionKind::ScrollButton => "scroll-button",
+            InputOptionKind::ClickMethod => "click-method",
+            InputOptionKind::LeftHanded => "left-handed",
+            InputOptionKind::MiddleEmulation => "middle-emulation",
+            InputOptionKind::Events => "events",
+            InputOptionKind::ScrollFactor => "scroll-factor",
+        }
+    }
+}
+
+impl InputOption {
+    /// Which option this is.
+    pub fn kind(&self) -> InputOptionKind {
+        match self {
+            InputOption::Accel(_) => InputOptionKind::Accel,
+            InputOption::AccelProfile(_) => InputOptionKind::AccelProfile,
+            InputOption::Tap(_) => InputOptionKind::Tap,
+            InputOption::TapButtonMap(_) => InputOptionKind::TapButtonMap,
+            InputOption::Drag(_) => InputOptionKind::Drag,
+            InputOption::DragLock(_) => InputOptionKind::DragLock,
+            InputOption::NaturalScroll(_) => InputOptionKind::NaturalScroll,
+            InputOption::Dwt(_) => InputOptionKind::Dwt,
+            InputOption::ScrollMethod(_) => InputOptionKind::ScrollMethod,
+            InputOption::ScrollButton(_) => InputOptionKind::ScrollButton,
+            InputOption::ClickMethod(_) => InputOptionKind::ClickMethod,
+            InputOption::LeftHanded(_) => InputOptionKind::LeftHanded,
+            InputOption::MiddleEmulation(_) => InputOptionKind::MiddleEmulation,
+            InputOption::Events(_) => InputOptionKind::Events,
+            InputOption::ScrollFactor(_) => InputOptionKind::ScrollFactor,
+        }
+    }
+
+    /// The value as `bspc input` spells it (`on`, `two_finger`, `0.5`).
+    pub fn value_string(&self) -> String {
+        let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
+        match self {
+            InputOption::Accel(f) | InputOption::ScrollFactor(f) => f.to_string(),
+            InputOption::AccelProfile(p) => p.name().to_string(),
+            InputOption::Tap(b)
+            | InputOption::Drag(b)
+            | InputOption::DragLock(b)
+            | InputOption::NaturalScroll(b)
+            | InputOption::Dwt(b)
+            | InputOption::LeftHanded(b)
+            | InputOption::MiddleEmulation(b) => on_off(*b),
+            InputOption::TapButtonMap(m) => m.name().to_string(),
+            InputOption::ScrollMethod(m) => m.name().to_string(),
+            InputOption::ScrollButton(code) => scroll_button_name(*code),
+            InputOption::ClickMethod(m) => m.name().to_string(),
+            InputOption::Events(e) => e.name().to_string(),
+        }
+    }
+}
+
+/// libinput's pointer acceleration profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccelProfile {
+    /// Constant factor.
+    Flat,
+    /// Depends on the speed (libinput's default).
+    Adaptive,
+}
+
+/// libinput's tap button maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapButtonMap {
+    /// 1/2/3 fingers: left/right/middle.
+    LeftRightMiddle,
+    /// 1/2/3 fingers: left/middle/right.
+    LeftMiddleRight,
+}
+
+/// libinput's scroll methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollMethod {
+    /// No scrolling from motion.
+    None,
+    /// Two fingers down.
+    TwoFinger,
+    /// A finger along the edge.
+    Edge,
+    /// Moving while a button is held.
+    OnButtonDown,
+}
+
+/// libinput's click methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickMethod {
+    /// No software buttons.
+    None,
+    /// Where the click lands picks the button.
+    ButtonAreas,
+    /// How many fingers are down picks the button.
+    Clickfinger,
+}
+
+/// libinput's send-events modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendEvents {
+    /// The device sends events.
+    Enabled,
+    /// The device sends nothing.
+    Disabled,
+    /// Off while an external mouse is plugged in (touchpads).
+    DisabledOnExternalMouse,
+}
+
+impl AccelProfile {
+    /// `flat`, `adaptive`.
+    pub fn name(self) -> &'static str {
+        match self {
+            AccelProfile::Flat => "flat",
+            AccelProfile::Adaptive => "adaptive",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        [AccelProfile::Flat, AccelProfile::Adaptive].into_iter().find(|v| v.name() == s)
+    }
+}
+
+impl TapButtonMap {
+    /// `lrm`, `lmr`.
+    pub fn name(self) -> &'static str {
+        match self {
+            TapButtonMap::LeftRightMiddle => "lrm",
+            TapButtonMap::LeftMiddleRight => "lmr",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        [TapButtonMap::LeftRightMiddle, TapButtonMap::LeftMiddleRight].into_iter().find(|v| v.name() == s)
+    }
+}
+
+impl ScrollMethod {
+    /// `none`, `two_finger`, `edge`, `on_button_down`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ScrollMethod::None => "none",
+            ScrollMethod::TwoFinger => "two_finger",
+            ScrollMethod::Edge => "edge",
+            ScrollMethod::OnButtonDown => "on_button_down",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        [ScrollMethod::None, ScrollMethod::TwoFinger, ScrollMethod::Edge, ScrollMethod::OnButtonDown]
+            .into_iter()
+            .find(|v| v.name() == s)
+    }
+}
+
+impl ClickMethod {
+    /// `none`, `button_areas`, `clickfinger`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ClickMethod::None => "none",
+            ClickMethod::ButtonAreas => "button_areas",
+            ClickMethod::Clickfinger => "clickfinger",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        [ClickMethod::None, ClickMethod::ButtonAreas, ClickMethod::Clickfinger].into_iter().find(|v| v.name() == s)
+    }
+}
+
+impl SendEvents {
+    /// `enabled`, `disabled`, `disabled_on_external_mouse`.
+    pub fn name(self) -> &'static str {
+        match self {
+            SendEvents::Enabled => "enabled",
+            SendEvents::Disabled => "disabled",
+            SendEvents::DisabledOnExternalMouse => "disabled_on_external_mouse",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        [SendEvents::Enabled, SendEvents::Disabled, SendEvents::DisabledOnExternalMouse]
+            .into_iter()
+            .find(|v| v.name() == s)
+    }
+}
+
+/// X11 button numbers and the evdev codes libinput uses for them
+/// (`BTN_LEFT`, `BTN_MIDDLE`, `BTN_RIGHT`, `BTN_SIDE`, `BTN_EXTRA`).
+/// 4–7 are the wheel, not buttons.
+const X11_BUTTONS: [(u32, u32); 5] = [(1, 0x110), (2, 0x112), (3, 0x111), (8, 0x113), (9, 0x114)];
+
+/// evdev's button code range (`BTN_MISC` up to `KEY_MAX`).
+const EVDEV_BUTTONS: std::ops::RangeInclusive<u32> = 0x100..=0x2ff;
+
+/// `--scroll-button`'s argument: `0` (none), an X11 button number
+/// (1, 2, 3, 8, 9) or an evdev button code (256–767). Returns the evdev
+/// code libinput's `config_scroll_set_button` takes.
+pub fn parse_scroll_button(s: &str) -> Option<u32> {
+    let n: u32 = s.parse().ok()?;
+    if n == 0 || EVDEV_BUTTONS.contains(&n) {
+        return Some(n);
+    }
+    X11_BUTTONS.iter().find(|(x, _)| *x == n).map(|(_, code)| *code)
+}
+
+/// How `bspc input` prints a scroll button: the X11 number when there is
+/// one, else the evdev code.
+pub fn scroll_button_name(code: u32) -> String {
+    X11_BUTTONS
+        .iter()
+        .find(|(_, c)| *c == code)
+        .map_or_else(|| code.to_string(), |(x, _)| x.to_string())
+}
+
+/// The xkb keymap fields `bspc input keyboard` sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XkbField {
+    /// `--layout us,ro`.
+    Layout,
+    /// `--variant ,std`.
+    Variant,
+    /// `--options grp:alt_shift_toggle,caps:escape`.
+    Options,
+    /// `--model pc105`.
+    Model,
+    /// `--rules evdev`.
+    Rules,
+}
+
+impl XkbField {
+    /// The long flag without its dashes; also the printed key.
+    pub fn name(self) -> &'static str {
+        match self {
+            XkbField::Layout => "layout",
+            XkbField::Variant => "variant",
+            XkbField::Options => "options",
+            XkbField::Model => "model",
+            XkbField::Rules => "rules",
+        }
+    }
+}
+
+/// Parses `input [<device> [COMMANDS]]`: `<device>` (a class —
+/// `keyboard`, `pointer`, `touchpad`, `touch`, `tablet` — or a device
+/// name) alone reports its current settings; no arguments at all lists
+/// every known input device. Numbers are checked here: repeat not
+/// negative, accel in -1..1, scroll factor in (0, 100], all finite.
 pub fn parse_input(args: &[String]) -> Result<Command, ParseError> {
     let mut i = 0;
-    let device = if !args.is_empty() && !args[0].starts_with('-') {
-        i = 1;
-        Some(args[0].clone())
-    } else {
-        None
+    let device = match args.first() {
+        Some(first) if !first.starts_with('-') => {
+            i = 1;
+            Some(first.clone())
+        }
+        _ => None,
     };
 
     let mut actions = Vec::new();
@@ -1055,33 +1412,40 @@ pub fn parse_input(args: &[String]) -> Result<Command, ParseError> {
         let flag = args[i].as_str();
         i += 1;
         let action = match flag {
-            "-r" | "--rate" => {
-                if i + 1 >= args.len() {
-                    return Err(ParseError::not_enough_arguments("input", flag));
-                }
-                let rate: i32 = args[i]
+            "-r" | "--rate" | "--repeat" => {
+                let raw_rate = take_str(args, &mut i, "input", flag)?;
+                let raw_delay = take_str(args, &mut i, "input", flag)?;
+                let rate: i32 = raw_rate
                     .parse()
                     .ok()
                     .filter(|r| *r >= 0)
-                    .ok_or_else(|| ParseError::invalid_argument("input", flag, &args[i]))?;
-                let delay: i32 = args[i + 1]
+                    .ok_or_else(|| ParseError::invalid_argument("input", flag, &raw_rate))?;
+                let delay: i32 = raw_delay
                     .parse()
                     .ok()
                     .filter(|d| *d >= 0)
-                    .ok_or_else(|| ParseError::invalid_argument("input", flag, &args[i + 1]))?;
-                i += 2;
+                    .ok_or_else(|| ParseError::invalid_argument("input", flag, &raw_delay))?;
                 InputAction::SetRepeat { rate, delay }
             }
-            "-a" | "--accel" => {
+            "--layout" | "--variant" | "--options" | "--model" | "--rules" => {
+                let field = match flag {
+                    "--layout" => XkbField::Layout,
+                    "--variant" => XkbField::Variant,
+                    "--options" => XkbField::Options,
+                    "--model" => XkbField::Model,
+                    _ => XkbField::Rules,
+                };
                 let raw = take_str(args, &mut i, "input", flag)?;
-                let factor: f64 = raw
-                    .parse()
-                    .ok()
-                    .filter(|f: &f64| f.is_finite())
-                    .ok_or_else(|| ParseError::invalid_argument("input", flag, &raw))?;
-                InputAction::SetAccel(factor)
+                // xkb names never hold spaces or control characters.
+                if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(ParseError::invalid_argument("input", flag, &raw));
+                }
+                InputAction::SetXkb(field, raw)
             }
-            other => return Err(ParseError::unknown_command("input", other)),
+            _ => {
+                let option = parse_input_option(args, &mut i, flag)?;
+                InputAction::Set(option)
+            }
         };
         actions.push(action);
     }
@@ -1091,6 +1455,62 @@ pub fn parse_input(args: &[String]) -> Result<Command, ParseError> {
     }
 
     Ok(Command::Input { device, actions })
+}
+
+/// One libinput option flag and its value, for [`parse_input`].
+fn parse_input_option(args: &[String], i: &mut usize, flag: &str) -> Result<InputOption, ParseError> {
+    let kind = match flag {
+        "-a" | "--accel" => InputOptionKind::Accel,
+        "--accel-profile" => InputOptionKind::AccelProfile,
+        "--tap" => InputOptionKind::Tap,
+        "--tap-button-map" => InputOptionKind::TapButtonMap,
+        "--drag" => InputOptionKind::Drag,
+        "--drag-lock" => InputOptionKind::DragLock,
+        "--natural-scroll" => InputOptionKind::NaturalScroll,
+        "--dwt" => InputOptionKind::Dwt,
+        "--scroll-method" => InputOptionKind::ScrollMethod,
+        "--scroll-button" => InputOptionKind::ScrollButton,
+        "--click-method" => InputOptionKind::ClickMethod,
+        "--left-handed" => InputOptionKind::LeftHanded,
+        "--middle-emulation" => InputOptionKind::MiddleEmulation,
+        "--events" => InputOptionKind::Events,
+        "--scroll-factor" => InputOptionKind::ScrollFactor,
+        other => return Err(ParseError::unknown_command("input", other)),
+    };
+    let raw = take_str(args, i, "input", flag)?;
+    let invalid = || ParseError::invalid_argument("input", flag, &raw);
+    let number = |ok: fn(f64) -> bool| raw.parse::<f64>().ok().filter(|f| f.is_finite() && ok(*f));
+    let option = match kind {
+        InputOptionKind::Accel => InputOption::Accel(number(|f| (-1.0..=1.0).contains(&f)).ok_or_else(invalid)?),
+        InputOptionKind::ScrollFactor => {
+            InputOption::ScrollFactor(number(|f| f > 0.0 && f <= 100.0).ok_or_else(invalid)?)
+        }
+        InputOptionKind::AccelProfile => InputOption::AccelProfile(AccelProfile::parse(&raw).ok_or_else(invalid)?),
+        InputOptionKind::TapButtonMap => InputOption::TapButtonMap(TapButtonMap::parse(&raw).ok_or_else(invalid)?),
+        InputOptionKind::ScrollMethod => InputOption::ScrollMethod(ScrollMethod::parse(&raw).ok_or_else(invalid)?),
+        InputOptionKind::ScrollButton => InputOption::ScrollButton(parse_scroll_button(&raw).ok_or_else(invalid)?),
+        InputOptionKind::ClickMethod => InputOption::ClickMethod(ClickMethod::parse(&raw).ok_or_else(invalid)?),
+        InputOptionKind::Events => InputOption::Events(SendEvents::parse(&raw).ok_or_else(invalid)?),
+        InputOptionKind::Tap
+        | InputOptionKind::Drag
+        | InputOptionKind::DragLock
+        | InputOptionKind::NaturalScroll
+        | InputOptionKind::Dwt
+        | InputOptionKind::LeftHanded
+        | InputOptionKind::MiddleEmulation => {
+            let on = parse_bool(&raw).ok_or_else(invalid)?;
+            match kind {
+                InputOptionKind::Tap => InputOption::Tap(on),
+                InputOptionKind::Drag => InputOption::Drag(on),
+                InputOptionKind::DragLock => InputOption::DragLock(on),
+                InputOptionKind::NaturalScroll => InputOption::NaturalScroll(on),
+                InputOptionKind::Dwt => InputOption::Dwt(on),
+                InputOptionKind::LeftHanded => InputOption::LeftHanded(on),
+                _ => InputOption::MiddleEmulation(on),
+            }
+        }
+    };
+    Ok(option)
 }
 
 fn take_rest(
@@ -2109,6 +2529,21 @@ mod tests {
     }
 
     #[test]
+    fn output_vrr_takes_on_or_off() {
+        assert_eq!(
+            parse(&args("output DP-1 --vrr on")).unwrap(),
+            Command::Output { name: Some("DP-1".to_string()), actions: vec![OutputAction::SetVrr(true)] }
+        );
+        assert_eq!(
+            parse(&args("output DP-1 --vrr false")).unwrap(),
+            Command::Output { name: Some("DP-1".to_string()), actions: vec![OutputAction::SetVrr(false)] }
+        );
+        assert!(parse(&args("output DP-1 --vrr maybe")).is_err());
+        assert!(parse(&args("output DP-1 --vrr")).is_err());
+        assert!(parse(&args("output --vrr on")).is_err());
+    }
+
+    #[test]
     fn output_create_headless_takes_no_name_and_an_optional_mode() {
         assert_eq!(
             parse(&args("output --create-headless")).unwrap(),
@@ -2143,6 +2578,13 @@ mod tests {
             "input keyboard -r 25 -1",
             "input pointer -a nan",
             "input pointer -a inf",
+            "input pointer -a 1.5",
+            "input pointer -a -2",
+            "input pointer --scroll-factor 0",
+            "input pointer --scroll-factor -1",
+            "input pointer --scroll-factor nan",
+            "input pointer --scroll-factor inf",
+            "input pointer --scroll-factor 101",
         ] {
             assert!(parse(&args(line)).is_err(), "{line}");
         }
@@ -2181,19 +2623,125 @@ mod tests {
             }
         );
 
-        let cmd = parse(&args("input mouse -a 1.5")).unwrap();
+        let cmd = parse(&args("input mouse -a 0.5")).unwrap();
         assert_eq!(
             cmd,
             Command::Input {
                 device: Some("mouse".to_string()),
-                actions: vec![InputAction::SetAccel(1.5)],
+                actions: vec![InputAction::Set(InputOption::Accel(0.5))],
+            }
+        );
+        // `--repeat` is `-r`'s long alias.
+        assert_eq!(
+            parse(&args("input keyboard --repeat 30 300")).unwrap(),
+            Command::Input {
+                device: Some("keyboard".to_string()),
+                actions: vec![InputAction::SetRepeat { rate: 30, delay: 300 }],
             }
         );
     }
 
     #[test]
     fn input_flags_with_no_device_is_an_error() {
-        assert!(parse(&args("input -a 1.5")).is_err());
+        assert!(parse(&args("input -a 0.5")).is_err());
+        assert!(parse(&args("input --tap on")).is_err());
+    }
+
+    #[test]
+    fn input_libinput_options_parse_in_order() {
+        let cmd = parse(&args(
+            "input touchpad --tap on --natural-scroll true --dwt off --scroll-method two_finger \
+             --click-method clickfinger --accel-profile flat --left-handed on --middle-emulation off \
+             --tap-button-map lmr --drag on --drag-lock off --events disabled_on_external_mouse \
+             --scroll-button 3 --scroll-factor 0.5",
+        ))
+        .unwrap();
+        let expected = vec![
+            InputOption::Tap(true),
+            InputOption::NaturalScroll(true),
+            InputOption::Dwt(false),
+            InputOption::ScrollMethod(ScrollMethod::TwoFinger),
+            InputOption::ClickMethod(ClickMethod::Clickfinger),
+            InputOption::AccelProfile(AccelProfile::Flat),
+            InputOption::LeftHanded(true),
+            InputOption::MiddleEmulation(false),
+            InputOption::TapButtonMap(TapButtonMap::LeftMiddleRight),
+            InputOption::Drag(true),
+            InputOption::DragLock(false),
+            InputOption::Events(SendEvents::DisabledOnExternalMouse),
+            // X11 button 3 is evdev BTN_RIGHT.
+            InputOption::ScrollButton(0x111),
+            InputOption::ScrollFactor(0.5),
+        ];
+        assert_eq!(
+            cmd,
+            Command::Input {
+                device: Some("touchpad".to_string()),
+                actions: expected.into_iter().map(InputAction::Set).collect(),
+            }
+        );
+    }
+
+    #[test]
+    fn input_option_values_are_checked() {
+        for line in [
+            "input touchpad --tap maybe",
+            "input touchpad --tap",
+            "input touchpad --scroll-method sideways",
+            "input touchpad --click-method none2",
+            "input touchpad --accel-profile custom",
+            "input touchpad --tap-button-map rml",
+            "input touchpad --events off",
+            "input pointer --scroll-button 4",
+            "input pointer --scroll-button 10",
+            "input pointer --scroll-button 768",
+            "input pointer --scroll-button -1",
+            "input pointer --frobnicate on",
+        ] {
+            assert!(parse(&args(line)).is_err(), "{line}");
+        }
+        for line in [
+            "input pointer --scroll-button 0",
+            "input pointer --scroll-button 274",
+            "input touchpad --scroll-method none",
+            "input touchpad --click-method none",
+            "input touchpad --events enabled",
+        ] {
+            assert!(parse(&args(line)).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
+    fn input_option_values_print_as_they_parse() {
+        assert_eq!(InputOption::Tap(true).value_string(), "on");
+        assert_eq!(InputOption::ScrollMethod(ScrollMethod::OnButtonDown).value_string(), "on_button_down");
+        assert_eq!(InputOption::ScrollButton(0x112).value_string(), "2");
+        assert_eq!(InputOption::ScrollButton(0x115).value_string(), "277");
+        assert_eq!(InputOption::Accel(-0.25).value_string(), "-0.25");
+        assert_eq!(InputOptionKind::NaturalScroll.name(), "natural-scroll");
+        assert_eq!(parse_scroll_button(&scroll_button_name(0x113)), Some(0x113));
+    }
+
+    #[test]
+    fn input_keyboard_xkb_fields() {
+        let cmd = parse(&args("input keyboard --layout us,ro --variant , --options grp:alt_shift_toggle,caps:escape --model pc105 --rules evdev")).unwrap();
+        assert_eq!(
+            cmd,
+            Command::Input {
+                device: Some("keyboard".to_string()),
+                actions: vec![
+                    InputAction::SetXkb(XkbField::Layout, "us,ro".to_string()),
+                    InputAction::SetXkb(XkbField::Variant, ",".to_string()),
+                    InputAction::SetXkb(XkbField::Options, "grp:alt_shift_toggle,caps:escape".to_string()),
+                    InputAction::SetXkb(XkbField::Model, "pc105".to_string()),
+                    InputAction::SetXkb(XkbField::Rules, "evdev".to_string()),
+                ],
+            }
+        );
+        // An empty value goes back to the default.
+        assert!(parse(&["input", "keyboard", "--layout", ""].map(String::from)).is_ok());
+        assert!(parse(&["input", "keyboard", "--layout", "us ro"].map(String::from)).is_err());
+        assert!(parse(&args("input keyboard --layout")).is_err());
     }
 
     #[test]

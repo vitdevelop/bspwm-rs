@@ -23,6 +23,10 @@ pub struct X11Extra {
     pub dock: bool,
     /// `_NET_WM_WINDOW_TYPE` includes `_NET_WM_WINDOW_TYPE_DESKTOP`.
     pub desktop: bool,
+    /// `_NET_WM_STATE` includes `_NET_WM_STATE_FULLSCREEN` (`None`: not read).
+    /// `X11Surface::is_fullscreen` cannot tell for a window mapped again: Smithay
+    /// adds the states it finds then to those the window had before.
+    pub fullscreen: Option<bool>,
     /// `_NET_WM_STATE` includes `_NET_WM_STATE_ABOVE`.
     pub above: bool,
     /// `_NET_WM_STATE` includes `_NET_WM_STATE_BELOW`.
@@ -227,7 +231,12 @@ fn write_desktops(conn: &RustConnection, names: &[String], current: u32) -> Opti
 fn foreign_x_clients(conn: &RustConnection) -> Option<usize> {
     use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt};
     let spec = ClientIdSpec { client: 0, mask: ClientIdMask::LOCAL_CLIENT_PID };
-    let reply = conn.res_query_client_ids(&[spec]).ok()?.reply().ok()?;
+    let reply = conn
+        .res_query_client_ids(&[spec])
+        .map_err(x11rb::errors::ReplyError::from)
+        .and_then(|cookie| cookie.reply())
+        .inspect_err(|err| tracing::debug!("cannot count the X11 clients: {err}"))
+        .ok()?;
     let own = std::process::id();
     // A client whose pid is unknown (not reported) counts as foreign.
     // Entry 0 is the X server itself, not a client of it.
@@ -255,6 +264,7 @@ fn read_extra(conn: &RustConnection, window: u32) -> Option<X11Extra> {
         if let Ok(reply) = conn.get_property(false, window, state, AtomEnum::ATOM, 0, 32).ok()?.reply() {
             let states: Vec<u32> = reply.value32().map(|v| v.collect()).unwrap_or_default();
             let has = |name: &[u8]| atom(name).is_some_and(|a| states.contains(&a));
+            extra.fullscreen = Some(has(b"_NET_WM_STATE_FULLSCREEN"));
             extra.above = has(b"_NET_WM_STATE_ABOVE");
             extra.below = has(b"_NET_WM_STATE_BELOW");
             extra.sticky = has(b"_NET_WM_STATE_STICKY");

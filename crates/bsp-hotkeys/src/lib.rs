@@ -12,8 +12,13 @@
 //! extension classifying a command as an in-process `bspc` call or a
 //! spawned shell command (`docs/bsp-hotkeys.md`'s "Binding execution"),
 //! and [`config::load`] tying all of the above into one call over a
-//! whole sxhkdrc file's contents. Not started: pointer bindings,
-//! `bspwmrc`/sxhkdrc reload, and wiring any of it into `bsp-compositor`.
+//! whole sxhkdrc file's contents, and [`trigger`], this project's
+//! touchpad-gesture and switch bindings (`gesture:swipe:3:left`,
+//! `switch:lid:on`). All of it is wired into `bsp-compositor`
+//! (`hotkeys.rs`), which also reloads sxhkdrc (`SIGUSR1`, `bspc wm -r`).
+//! [`route`] states when the compositor forwards a key or button event to
+//! the focused client (X11 decides that through sxhkd's passive grabs) and
+//! maps evdev buttons and wheel notches to sxhkd's `buttonN`.
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
@@ -23,4 +28,6 @@ pub mod dispatch;
 pub mod expand;
 pub mod lexer;
 pub mod matcher;
+pub mod route;
 mod token;
+pub mod trigger;

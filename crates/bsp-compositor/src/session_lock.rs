@@ -52,6 +52,23 @@ pub struct SessionLock {
     owner: Option<ExtSessionLockV1>,
     /// An `unlock_and_destroy` arrived; `poll` decides whether it counts.
     unlock_requested: bool,
+    /// The session was already locked, by a locker that died, when the pending
+    /// one asked: that one giving up must not unlock it.
+    takeover: bool,
+    /// The pending locker destroyed its lock before it was confirmed; `poll`
+    /// goes back to the unlocked state.
+    abandoned: bool,
+}
+
+/// Whether a new locker takes the session over from one that died while
+/// holding it, so that giving up before it is confirmed leaves the session
+/// locked. Not so if the session is on its way to unlocked (`unlocking`: its
+/// locker unlocked it, or gave up before it was confirmed, and [`poll`] has not
+/// acted on it yet), nor if its locker died waiting to be confirmed
+/// (`pending`), unless that one was taking over itself (`takeover`: what this
+/// returned for it).
+fn takes_over(locked: bool, unlocking: bool, pending: bool, takeover: bool) -> bool {
+    locked && !unlocking && (!pending || takeover)
 }
 
 fn data(output: &Output) -> &OutputLock {
@@ -90,7 +107,12 @@ impl<Bd: Backend + 'static> SessionLockHandler for State<Bd> {
             tracing::warn!("session lock refused: another locker holds the session");
             return;
         }
-        tracing::info!(takeover = lock.locked, "session lock requested");
+        // A locker that died before it was confirmed never locked the session.
+        // An unlock from this turn, which `poll` has not done yet, counts too.
+        let unlocking = std::mem::take(&mut lock.unlock_requested) || lock.abandoned;
+        lock.takeover = takes_over(lock.locked, unlocking, lock.pending.is_some(), lock.takeover);
+        lock.abandoned = false;
+        tracing::info!(takeover = lock.takeover, "session lock requested");
         lock.owner = Some(confirmation.ext_session_lock().clone());
         lock.locked = true;
         lock.pending = Some(confirmation);
@@ -103,17 +125,39 @@ impl<Bd: Backend + 'static> SessionLockHandler for State<Bd> {
             }
         }
         self.backend_data.queue_redraw();
-        // Keyboard focus leaves the windows at once.
+        // Keyboard focus leaves the windows at once. An X11 client's keyboard
+        // grab gets every key and ignores focus changes, so with one the
+        // password went to that client and the locker saw nothing: it ends here,
+        // and none starts until the unlock (`keyboard_focus_for_xsurface`). An
+        // input method's grab stays: it follows the focus and hands the keys on.
+        let x11_grab = crate::protocols::x11_keyboard_grab(self);
         if let Some(keyboard) = self.seat.get_keyboard() {
+            if x11_grab {
+                tracing::info!("X11 keyboard grab ended: the session is locked");
+                keyboard.unset_grab(self);
+            }
             keyboard.set_focus(self, None, smithay::utils::SERIAL_COUNTER.next_serial());
         }
     }
 
     fn unlock(&mut self) {
-        // Smithay calls this for any lock object's `unlock_and_destroy`, a
-        // refused one's too, without saying which. That shows once the
-        // destroyed object is gone, so `poll` decides.
+        // Smithay calls this only for the confirmed locker (any other's
+        // `unlock_and_destroy` is a protocol error); `poll` does it.
         self.protocols.session_lock.unlock_requested = true;
+    }
+
+    /// The locker gave up before `locked` was sent (a plain `destroy`). The
+    /// session goes back to what it was: unlocked, or still locked if this one
+    /// was taking over from a locker that died.
+    fn lock_destroyed(&mut self, destroyed: &ExtSessionLockV1) {
+        let lock = &mut self.protocols.session_lock;
+        if lock.owner.as_ref() != Some(destroyed) || lock.pending.is_none() {
+            return;
+        }
+        tracing::info!(takeover = lock.takeover, "session lock abandoned before it was confirmed");
+        lock.pending = None;
+        lock.owner = None;
+        lock.abandoned = !lock.takeover;
     }
 
     fn new_surface(&mut self, surface: LockSurface, wl_output: WlOutput) {
@@ -141,7 +185,6 @@ impl<Bd: Backend + 'static> SessionLockHandler for State<Bd> {
         self.backend_data.queue_redraw();
     }
 }
-smithay::delegate_session_lock!(@<Bd: Backend + 'static> State<Bd>);
 
 /// Ends the lock: windows are drawn and take the keyboard again.
 fn unlock<Bd: Backend + 'static>(state: &mut State<Bd>) {
@@ -165,11 +208,9 @@ fn unlock<Bd: Backend + 'static>(state: &mut State<Bd>) {
 /// pending lock once every output has a live lock surface. Called after
 /// each event-loop turn.
 ///
-/// The unlock counts only if the owner's lock object is gone: the request
-/// destroys the object that sent it, so a refused locker's unlock leaves
-/// the owner alive. (Smithay already killed that client for it.) An unlock
-/// before `locked` was sent is a protocol error too, so the session stays
-/// locked.
+/// The request destroys the lock object that sent it, so an unlock with the
+/// owner's object still alive is not the owner's and is ignored: a second
+/// check behind Smithay's own.
 pub fn poll<Bd: Backend + 'static>(state: &mut State<Bd>) {
     let lock = &mut state.protocols.session_lock;
     if std::mem::take(&mut lock.unlock_requested) {
@@ -178,6 +219,9 @@ pub fn poll<Bd: Backend + 'static>(state: &mut State<Bd>) {
         } else if lock.locked && lock.pending.is_none() {
             unlock(state);
         }
+    }
+    if std::mem::take(&mut state.protocols.session_lock.abandoned) {
+        unlock(state);
     }
     if state.protocols.session_lock.pending.is_none() {
         return;
@@ -224,5 +268,30 @@ pub fn send_frames(output: &Output, time: std::time::Duration) {
         smithay::desktop::utils::send_frames_surface_tree(&surface, output, time, Some(std::time::Duration::ZERO), |_, _| {
             Some(output.clone())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::takes_over;
+
+    #[test]
+    fn only_a_confirmed_lock_is_taken_over() {
+        // Unlocked.
+        assert!(!takes_over(false, false, false, false));
+        // The locker holding the session died.
+        assert!(takes_over(true, false, false, false));
+        // It died before it was confirmed.
+        assert!(!takes_over(true, false, true, false));
+        // It unlocked, or gave up before it was confirmed, in this very turn.
+        assert!(!takes_over(true, true, false, false));
+    }
+
+    #[test]
+    fn a_takeover_that_fails_is_still_a_takeover_for_the_next_locker() {
+        // It died waiting.
+        assert!(takes_over(true, false, true, true));
+        // It gave up: `lock_destroyed` does not mark a takeover abandoned.
+        assert!(takes_over(true, false, false, true));
     }
 }

@@ -24,31 +24,33 @@ use crate::state::{Backend, State};
 
 /// Binds the control socket and registers it with the event loop. Logs a
 /// warning and leaves IPC disabled if the socket path cannot be resolved
-/// or bound — `bspc-rs` then cannot reach this compositor, but nothing
-/// else is affected.
-pub fn init<Bd: Backend + 'static>(state: &mut State<Bd>) {
-    let Some(path) = wire::socket_path() else {
+/// (an environment with neither variable) and leaves IPC disabled; a socket that
+/// cannot be bound or registered is a start-up failure (bspwm: `src/bspwm.c`
+/// `main()` `err("Couldn't bind a name to the socket.\n")`).
+pub fn init<Bd: Backend + 'static>(state: &mut State<Bd>) -> Result<(), crate::StartupFailed> {
+    let Some(mut path) = wire::socket_path() else {
         tracing::warn!("no BSPWM_SOCKET/XDG_RUNTIME_DIR: control socket disabled");
-        return;
+        return Ok(());
     };
-    let explicit = std::env::var_os(wire::SOCKET_ENV_VAR).is_some();
     let bound = match Listener::bind(&path) {
-        // Another bspwm-rs (another VT) answers at the default path: take a
-        // path of our own instead of taking over (or, on exit, deleting) its
+        // Another bspwm-rs answers there: on another VT, or the one this was
+        // started in, whose children all have its `BSPWM_SOCKET`. Take a path
+        // of our own instead of taking over (or, on exit, deleting) its
         // socket, which left the first session's `bspc` and hotkeys dead.
-        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && !explicit => {
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
             let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| std::process::id().to_string());
-            let own = path.with_file_name(format!("bspwm-rs-{display}-socket"));
+            let own = own_socket_path(&path, std::env::var_os("XDG_RUNTIME_DIR").as_deref(), &display);
             tracing::info!(taken = %path.display(), path = %own.display(), "another instance owns the control socket; using one of our own");
-            Listener::bind(&own)
+            path = own;
+            Listener::bind(&path)
         }
         other => other,
     };
     let listener = match bound {
         Ok(l) => l,
         Err(err) => {
-            tracing::warn!(path = %path.display(), "failed to bind the control socket: {err}");
-            return;
+            tracing::error!(path = %path.display(), "failed to bind the control socket: {err}");
+            return Err(crate::StartupFailed);
         }
     };
     tracing::info!(path = %listener.path().display(), "control socket listening");
@@ -74,7 +76,20 @@ pub fn init<Bd: Backend + 'static>(state: &mut State<Bd>) {
         Ok(PostAction::Continue)
     });
     if let Err(err) = registered {
-        tracing::warn!("failed to register the control socket with the event loop: {err}");
+        tracing::error!("failed to register the control socket with the event loop: {err}");
+        return Err(crate::StartupFailed);
+    }
+    Ok(())
+}
+
+/// The control socket of an instance that finds `taken` in use:
+/// `bspwm-rs-DISPLAY-socket` in the runtime directory, or without one next to
+/// `taken`.
+fn own_socket_path(taken: &std::path::Path, runtime_dir: Option<&std::ffi::OsStr>, display: &str) -> std::path::PathBuf {
+    let name = format!("bspwm-rs-{display}-socket");
+    match runtime_dir.filter(|dir| !dir.is_empty()) {
+        Some(dir) => std::path::Path::new(dir).join(name),
+        None => taken.with_file_name(name),
     }
 }
 
@@ -164,6 +179,25 @@ fn on_readable<Bd: Backend + 'static>(state: &mut State<Bd>, slot: &mut ConnSlot
             crate::state::EXIT_STATUS.store(status.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
             state.running = false;
             reply_and_close(state, slot, Reply::Ok(String::new()));
+            PostAction::Remove
+        }
+        Command::Subscribe { fifo: true, count, masks } => {
+            // bspwm: `cmd_subscribe()` with `-f`: a FIFO is made, its path is
+            // the reply, the client connection is closed, and the events go
+            // to the FIFO (opened without blocking, once a reader appears).
+            match bsp_ipc::server::FifoSink::create() {
+                Ok(sink) => {
+                    let path = format!("{}\n", sink.path().display());
+                    let report = build_report_line(state);
+                    state.subscribers.add_fifo(sink, masks, count, &report);
+                    reply_and_close(state, slot, Reply::Ok(path));
+                    flush_ipc(state); // arms the retry timer while no reader has opened it
+                }
+                Err(err) => {
+                    tracing::warn!("subscribe --fifo: {err}");
+                    reply_and_close(state, slot, Reply::Fail("subscribe --fifo: Can't create FIFO.\n".to_string()));
+                }
+            }
             PostAction::Remove
         }
         Command::Subscribe { count, masks, .. } => {
@@ -277,6 +311,7 @@ pub(crate) fn execute_and_broadcast<Bd: Backend + 'static>(state: &mut State<Bd>
     // at the end of this event-loop turn (or before the next input event), so
     // a burst of commands in one turn reconciles once.
     state.request_warp(focus_before);
+    crate::cursor_hide::settings_changed(state);
     for event in &events {
         state.subscribers.broadcast_event(event);
     }
@@ -367,8 +402,8 @@ fn apply_pending_kills<Bd: Backend + 'static>(state: &mut State<Bd>) {
 /// while `bsp_ipc::exec` ran: mode/scale/position on the Smithay
 /// `Output` (and the backend, for a mode), then the matching `bsp-core`
 /// monitor's rectangle via `exec::set_monitor_rectangle` (the same path
-/// `bspc monitor -g` takes); keyboard repeat on the seat, pointer accel
-/// on the backend's libinput device. Returns the first failure's message
+/// `bspc monitor -g` takes); input changes through `apply_input_changes`.
+/// Returns the first failure's message
 /// (later changes are still attempted).
 /// The Wayland transform for `t`.
 fn wl_transform(t: bsp_ipc::command::OutputTransform) -> smithay::utils::Transform {
@@ -390,11 +425,10 @@ fn apply_hardware_changes<Bd: Backend + 'static>(
     state: &mut State<Bd>,
     events: &mut Vec<bsp_ipc::report::Event>,
 ) -> Result<(), String> {
-    use bsp_ipc::command::{InputAction, OutputAction};
+    use bsp_ipc::command::OutputAction;
     use smithay::output::Scale;
 
     let outputs = std::mem::take(&mut state.adapter.hw.pending_outputs);
-    let inputs = std::mem::take(&mut state.adapter.hw.pending_inputs);
     let mut first_error: Option<String> = None;
 
     for (name, action) in outputs {
@@ -450,6 +484,21 @@ fn apply_hardware_changes<Bd: Backend + 'static>(
                 state.backend_data.reset_buffers(&output);
                 state.backend_data.queue_redraw();
             }
+            OutputAction::SetVrr(on) => {
+                // The geometry is unchanged: nothing below applies.
+                let (now, result) = state.backend_data.set_output_vrr(&output, on);
+                // The model took the request; it gets what the backend really has.
+                if let Some(hw) = state.adapter.hw.outputs.iter_mut().find(|o| o.name == name) {
+                    hw.vrr = now;
+                }
+                match result {
+                    Ok(()) => state.backend_data.queue_redraw(),
+                    Err(msg) => {
+                        first_error.get_or_insert(msg);
+                    }
+                }
+                continue;
+            }
         }
         // Mode and scale change the output's logical size; a moved output
         // also changed its origin: re-map at the (possibly new) position
@@ -478,22 +527,162 @@ fn apply_hardware_changes<Bd: Backend + 'static>(
         state.rearrange_layers(&output);
     }
 
-    for (device, action) in inputs {
-        match action {
-            InputAction::SetRepeat { rate, delay } => {
+    if let Err(msg) = apply_input_changes(state) {
+        first_error.get_or_insert(msg);
+    }
+
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Applies the input changes `crate::input_config::InputModel` queued:
+/// repeat through `KeyboardHandle::change_repeat_info`, the keymap
+/// through [`apply_keymap`], libinput options through [`apply_setting`]
+/// (which re-reads each device's real values). A keymap that does not
+/// compile leaves the old one in place and puts back the old names; an
+/// option every device refused puts back the option's previous stored
+/// value (if it is still the one stored), and its fallbacks are not
+/// applied; once some device took it, each device that cannot gets its
+/// fallback value, a refusal of which is only logged. Returns the first
+/// failure (later changes are still attempted, and those applied stay).
+fn apply_input_changes<Bd: Backend + 'static>(state: &mut State<Bd>) -> Result<(), String> {
+    use crate::input_config::Pending;
+
+    let pending = std::mem::take(&mut state.adapter.hw.input.pending);
+    let mut first_error: Option<String> = None;
+    for change in pending {
+        match change {
+            Pending::Repeat { rate, delay } => {
                 if let Some(keyboard) = state.seat.get_keyboard() {
                     keyboard.change_repeat_info(rate, delay);
                 }
             }
-            InputAction::SetAccel(accel) => {
-                if let Err(msg) = state.backend_data.set_pointer_accel(&device, accel) {
+            Pending::Keymap { previous } => {
+                if let Err(msg) = apply_keymap(state) {
+                    state.adapter.hw.input.xkb = previous;
                     first_error.get_or_insert(msg);
+                }
+            }
+            Pending::Setting { target, option, previous, keys, skipped, fallbacks } => {
+                for why in &skipped {
+                    tracing::warn!("{why}");
+                }
+                match apply_setting(state, &target, &option, &keys) {
+                    Ok(()) => {
+                        for (key, value) in &fallbacks {
+                            // Refusals are logged by `apply_setting`.
+                            let _ = apply_setting(state, &target, value, std::slice::from_ref(key));
+                        }
+                    }
+                    Err(msg) => {
+                        // No device took it: none changed, so only the stored
+                        // value has to go back.
+                        state.adapter.hw.input.restore(&target, &option, previous);
+                        first_error.get_or_insert(msg);
+                    }
                 }
             }
         }
     }
-
     first_error.map_or(Ok(()), Err)
+}
+
+/// Rebuilds the seat keymap from the stored xkb names
+/// (`KeyboardHandle::set_xkb_config`), keeping the layout that was active
+/// when it is still in the new keymap. The fresh xkb state Smithay builds
+/// has every lock off (NumLock, CapsLock), and they stay off. With no seat keyboard (the startup keymap did not compile) one is
+/// created from these names, with the stored repeat, and set up as at
+/// startup. `Err` (the old keymap stays) when the names do not compile.
+/// An input method holding a keyboard grab gets the new keymap from Smithay
+/// with the next key.
+fn apply_keymap<Bd: Backend + 'static>(state: &mut State<Bd>) -> Result<(), String> {
+    use smithay::input::keyboard::{Layout, XkbConfig};
+    let names = state.adapter.hw.input.xkb.clone();
+    let default_layout = std::env::var("XKB_DEFAULT_LAYOUT").unwrap_or_default();
+    let layout = names.layout_to_build(&default_layout);
+    let config = XkbConfig {
+        rules: &names.rules,
+        model: &names.model,
+        layout,
+        variant: &names.variant,
+        // `Some` even when empty: an emptied option list means none,
+        // not `XKB_DEFAULT_OPTIONS` again.
+        options: Some(names.options.clone()),
+    };
+    let failed = |err: &dyn std::fmt::Display, outcome: &str| {
+        format!(
+            "input: no keymap for layout '{}' variant '{}' options '{}' model '{}' rules '{}' ({err}); {outcome}.\n",
+            layout, names.variant, names.options, names.model, names.rules
+        )
+    };
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        let (rate, delay) = state.adapter.hw.input.repeat;
+        let keyboard = state
+            .seat
+            .add_keyboard(config, delay, rate)
+            .map_err(|err| failed(&err, "there is still no seat keyboard"))?;
+        tracing::info!(?names, "seat keyboard created");
+        // What startup does after `add_keyboard`: LEDs to the hardware,
+        // `Hyper`/`Meta` in sxhkdrc resolved; the focus follows in the sync
+        // this command requests.
+        state.backend_data.update_led_state(keyboard.led_state());
+        crate::hotkeys::keymap_changed(state);
+        state.request_sync();
+        return Ok(());
+    };
+    // The keymap being replaced is the seat's own, not one a virtual keyboard brought.
+    crate::virtual_keyboard::restore_seat_keymap(state);
+    let layout_before = keyboard.modifier_state().serialized.layout_effective;
+    keyboard.set_xkb_config(state, config).map_err(|err| failed(&err, "the old one stays"))?;
+    tracing::info!(?names, "keymap changed");
+    let layouts = keyboard.with_xkb_state(state, |ctx| ctx.xkb().lock().map_or(0, |xkb| xkb.layouts().count()));
+    if layout_before != 0 && usize::try_from(layout_before).is_ok_and(|l| l < layouts) {
+        keyboard.with_xkb_state(state, |mut ctx| ctx.set_layout(Layout(layout_before)));
+    }
+    // `Hyper`/`Meta` in sxhkdrc were resolved against the old keymap:
+    // resolve the bindings as loaded again (the file is not re-read).
+    crate::hotkeys::keymap_changed(state);
+    Ok(())
+}
+
+/// Sets `option` on every device of `keys` through
+/// `Backend::configure_input`, then re-reads each one's real values. A
+/// device that refuses it is logged and skipped; `Err` only when `keys`
+/// is not empty and every one refused (the message of the only device, or
+/// a summary naming the first refusal).
+fn apply_setting<Bd: Backend + 'static>(
+    state: &mut State<Bd>,
+    target: &crate::input_config::Target,
+    option: &bsp_ipc::command::InputOption,
+    keys: &[String],
+) -> Result<(), String> {
+    let mut accepted = false;
+    let mut first_refusal: Option<String> = None;
+    for key in keys {
+        match state.backend_data.configure_input(key, option) {
+            Ok(()) => accepted = true,
+            Err(msg) => {
+                tracing::warn!(device = key, "{}; skipped", msg.trim_end().trim_end_matches('.'));
+                first_refusal.get_or_insert(msg);
+            }
+        }
+        if let Some(current) = state.backend_data.input_current(key) {
+            state.adapter.hw.input.set_current(key, current);
+        }
+    }
+    match first_refusal {
+        Some(msg) if !accepted => Err(if keys.len() == 1 {
+            msg
+        } else {
+            format!(
+                "input: none of the {} took {} {} (first: {}); nothing was stored.\n",
+                target.describe(),
+                option.kind().name(),
+                option.value_string(),
+                msg.trim_end().trim_start_matches("input: ").trim_end_matches('.')
+            )
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Applies the output/input changes queued in the hardware model right
@@ -585,4 +774,29 @@ fn build_report<Bd: Backend + 'static>(state: &State<Bd>) -> bsp_ipc::report::Re
 
 fn build_report_line<Bd: Backend + 'static>(state: &State<Bd>) -> String {
     build_report(state).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::own_socket_path;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn a_taken_socket_path_gives_one_named_after_our_display() {
+        let default = Path::new("/run/user/1000/bspwm-rs-socket");
+        let own = own_socket_path(default, Some(OsStr::new("/run/user/1000")), "wayland-2");
+        assert_eq!(own, Path::new("/run/user/1000/bspwm-rs-wayland-2-socket"));
+        // A `BSPWM_SOCKET` elsewhere: ours still goes to the runtime directory.
+        let own = own_socket_path(Path::new("/tmp/mine"), Some(OsStr::new("/run/user/1000")), "wayland-2");
+        assert_eq!(own, Path::new("/run/user/1000/bspwm-rs-wayland-2-socket"));
+    }
+
+    #[test]
+    fn without_a_runtime_directory_it_is_next_to_the_taken_one() {
+        for runtime_dir in [None, Some(OsStr::new(""))] {
+            let own = own_socket_path(Path::new("/tmp/mine"), runtime_dir, "wayland-2");
+            assert_eq!(own, Path::new("/tmp/bspwm-rs-wayland-2-socket"));
+        }
+    }
 }

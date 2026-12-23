@@ -413,7 +413,7 @@ pub fn fulfill<Bd: Backend + 'static>(state: &mut State<Bd>) {
             output: &output,
             space: &state.space,
             wm: &state.wm,
-            cursor: (session.paint_cursors && resolved.window.is_none()).then_some((&state.cursor_status, cursor_location)),
+            cursor: (session.paint_cursors && resolved.window.is_none()).then_some(()).and_then(|()| crate::cursor_hide::cursor_to_draw(&state.cursor_hide, &state.cursor_status)).map(|status| (status, cursor_location)),
             window: resolved.window.as_ref(),
         };
         let (w, h) = resolved.size;

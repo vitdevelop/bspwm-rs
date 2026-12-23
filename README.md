@@ -92,10 +92,12 @@ Things bspwm did through X11 tools have their own commands:
 
 ```
 bspc input keyboard -r 66 350       # key repeat, instead of xset r rate
+bspc input keyboard --layout us,ro --options grp:alt_shift_toggle  # instead of setxkbmap
+bspc input touchpad --tap on --natural-scroll on  # instead of xinput
 bspc output HDMI-A-1 -m 1920x1080@60 # instead of xrandr
 ```
 
-The keyboard layout comes from `XKB_DEFAULT_LAYOUT` and `XKB_DEFAULT_OPTIONS`, which `bspwm-rs-session` reads from `~/.config/bspwm-rs/session.env`. `docs/migrating.md` lists everything an existing bspwm setup has to change.
+The keyboard layout starts from `XKB_DEFAULT_LAYOUT` and `XKB_DEFAULT_OPTIONS`, which `bspwm-rs-session` reads from `~/.config/bspwm-rs/session.env`; `bspc input keyboard --layout …` changes it at runtime. `bspc input` lists the input devices, and `bspc input <class or device>` prints its settings. `docs/migrating.md` lists everything an existing bspwm setup has to change.
 
 ## Documents
 
@@ -108,6 +110,18 @@ The keyboard layout comes from `XKB_DEFAULT_LAYOUT` and `XKB_DEFAULT_OPTIONS`, w
 | [docs/bsp-compositor.md](docs/bsp-compositor.md) | The Smithay layer: rendering, input, outputs, protocols |
 | [docs/migrating.md](docs/migrating.md) | What an existing bspwm setup has to change |
 | [CHANGELOG.md](CHANGELOG.md) | Every function added, changed or removed |
+
+### Man pages
+
+`docs/man/` holds the reference manuals: `bspc-rs.1` (every `bspc` command, selector, setting, rule key and event), `bspwm-rs.1` (the compositor: start-up, environment, files, signals) and `bspwm-rs-sxhkdrc.5` (the hotkey file, with gestures and switches). Read them from the source tree with `man -l`:
+
+```
+man -l docs/man/bspc-rs.1
+man -l docs/man/bspwm-rs.1
+man -l docs/man/bspwm-rs-sxhkdrc.5
+```
+
+`crates/bsp-ipc/tests/manpage.rs` fails when `bspc-rs.1` misses a domain, a long option or a `config` setting.
 
 ## Contributing
 

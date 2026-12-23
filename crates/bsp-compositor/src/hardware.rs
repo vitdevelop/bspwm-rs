@@ -13,10 +13,6 @@
 
 use bsp_ipc::command::{InputAction, OutputAction, OutputMode};
 
-/// The virtual input device name that addresses the seat keyboard
-/// (`bspc input keyboard -r RATE DELAY`).
-pub const KEYBOARD: &str = "keyboard";
-
 /// Two refresh rates (millihertz) this close are the same mode: `bspc
 /// output -m 1920x1080@60` must match a real 59.94 Hz mode.
 const REFRESH_TOLERANCE_MHZ: i32 = 500;
@@ -39,21 +35,22 @@ pub struct HwOutput {
     pub position: (i32, i32),
     /// Rotation and flip.
     pub transform: bsp_ipc::command::OutputTransform,
+    /// The connector can do variable refresh rate (`vrr_capable`, DRM only).
+    pub vrr_capable: bool,
+    /// Variable refresh rate is on.
+    pub vrr: bool,
 }
 
-/// Seat keyboard repeat and per-pointer acceleration, plus queued changes.
+/// Outputs and input settings, plus queued changes.
 #[derive(Debug, Clone, Default)]
 pub struct HwModel {
     /// Known outputs, in creation order.
     pub outputs: Vec<HwOutput>,
-    /// `(name, acceleration)` per known pointer device.
-    pub pointers: Vec<(String, f64)>,
-    /// Keyboard repeat `(rate, delay_ms)`.
-    pub repeat: (i32, i32),
+    /// Input devices, stored `bspc input` settings, keyboard repeat and
+    /// keymap names, and queued input changes.
+    pub input: crate::input_config::InputModel,
     /// Validated, not yet applied output changes.
     pub pending_outputs: Vec<(String, OutputAction)>,
-    /// Validated, not yet applied input changes.
-    pub pending_inputs: Vec<(String, InputAction)>,
 }
 
 /// The mode of `modes` matching `wanted`: same size, nearest refresh
@@ -77,18 +74,24 @@ impl HwModel {
         self.outputs.iter().map(|o| o.name.clone()).collect()
     }
 
-    /// `name`'s settings: current mode, scale, position, then the
-    /// available modes.
+    /// `name`'s settings: current mode, scale, position, variable refresh
+    /// rate (`on`, `off`, or `unsupported`), then the available modes.
     pub fn output_settings(&self, name: &str) -> Option<String> {
         let o = self.outputs.iter().find(|o| o.name == name)?;
         let modes: Vec<String> = o.modes.iter().map(|m| format_mode(*m)).collect();
+        let vrr = match (o.vrr_capable, o.vrr) {
+            (_, true) => "on",
+            (true, false) => "off",
+            (false, false) => "unsupported",
+        };
         Some(format!(
-            "mode {}\nscale {}\ntransform {}\nposition {} {}\nmodes {}\n",
+            "mode {}\nscale {}\ntransform {}\nposition {} {}\nvrr {}\nmodes {}\n",
             format_mode(o.mode),
             o.scale,
             o.transform.name(),
             o.position.0,
             o.position.1,
+            vrr,
             modes.join(" ")
         ))
     }
@@ -162,52 +165,77 @@ impl HwModel {
                 o.transform = *t;
                 action.clone()
             }
+            OutputAction::SetVrr(on) => {
+                if *on && !o.vrr_capable {
+                    return Err(if name.starts_with(HEADLESS_PREFIX) {
+                        format!("output: '{name}' is a virtual output; it has no variable refresh rate.\n")
+                    } else {
+                        format!("output: '{name}' does not support variable refresh rate (the connector is not vrr_capable, or this is not the DRM backend).\n")
+                    });
+                }
+                if name.starts_with(HEADLESS_PREFIX) {
+                    // Off on a virtual output: nothing to do.
+                    return Ok(());
+                }
+                // Queued even when unchanged: `off` also makes the backend
+                // forget a wish remembered for this connector name.
+                o.vrr = *on;
+                action.clone()
+            }
             OutputAction::CreateHeadless(_) | OutputAction::Remove => return Ok(()),
         };
         self.pending_outputs.push((name.to_string(), action));
         Ok(())
     }
 
-    /// Every input device name: the virtual `keyboard`, then each pointer.
+    /// The actions that bring each output named in `names` back to how
+    /// `before` had it, only where it differs now: transform, mode, position,
+    /// scale, then variable refresh rate (after the mode, as
+    /// `output_management::evaluate` orders them). For an output
+    /// configuration whose apply failed half-way: queued with
+    /// [`Self::set_outputs`], they undo what did get applied. An output missing
+    /// from either side (a virtual one just removed) is skipped.
+    pub fn restore_actions(&self, before: &[HwOutput], names: &[String]) -> Vec<(String, OutputAction)> {
+        let mut actions = Vec::new();
+        for name in names {
+            let (Some(was), Some(now)) = (before.iter().find(|o| &o.name == name), self.outputs.iter().find(|o| &o.name == name)) else {
+                continue;
+            };
+            if was.transform != now.transform {
+                actions.push((name.clone(), OutputAction::SetTransform(was.transform)));
+            }
+            if was.mode != now.mode {
+                actions.push((name.clone(), OutputAction::SetMode(was.mode)));
+            }
+            if was.position != now.position {
+                actions.push((name.clone(), OutputAction::SetPosition(was.position.0, was.position.1)));
+            }
+            if was.scale != now.scale {
+                actions.push((name.clone(), OutputAction::SetScale(was.scale)));
+            }
+            if was.vrr != now.vrr {
+                actions.push((name.clone(), OutputAction::SetVrr(was.vrr)));
+            }
+        }
+        actions
+    }
+
+    /// One line per input device: its classes, then its name
+    /// (`crate::input_config::InputModel::names`).
     pub fn input_names(&self) -> Vec<String> {
-        std::iter::once(KEYBOARD.to_string())
-            .chain(self.pointers.iter().map(|(n, _)| n.clone()))
-            .collect()
+        self.input.names()
     }
 
-    /// `device`'s settings.
+    /// The settings of a device class or device name.
     pub fn input_settings(&self, device: &str) -> Option<String> {
-        if device == KEYBOARD {
-            return Some(format!("rate {}\ndelay {}\n", self.repeat.0, self.repeat.1));
-        }
-        let (_, accel) = self.pointers.iter().find(|(n, _)| n == device)?;
-        Some(format!("accel {accel}\n"))
+        self.input.settings(device)
     }
 
-    /// Validates `action` against `device`, records and queues it.
-    pub fn set_input(&mut self, device: &str, action: &InputAction) -> Result<(), String> {
-        match action {
-            InputAction::SetRepeat { rate, delay } => {
-                if device != KEYBOARD {
-                    return Err(format!("input: '{device}' is not a keyboard (use 'keyboard').\n"));
-                }
-                if *rate < 0 || *delay < 0 {
-                    return Err("input: rate and delay must not be negative.\n".to_string());
-                }
-                self.repeat = (*rate, *delay);
-            }
-            InputAction::SetAccel(a) => {
-                if !a.is_finite() || !(-1.0..=1.0).contains(a) {
-                    return Err("input: accel must be between -1 and 1.\n".to_string());
-                }
-                let Some(p) = self.pointers.iter_mut().find(|(n, _)| n == device) else {
-                    return Err(format!("input: unknown pointer device '{device}'.\n"));
-                };
-                p.1 = *a;
-            }
-        }
-        self.pending_inputs.push((device.to_string(), action.clone()));
-        Ok(())
+    /// Validates every action of one `bspc input` command for a device
+    /// class or name, and stores and queues them all only if every one is
+    /// accepted (`crate::input_config::InputModel::set_all`).
+    pub fn set_input(&mut self, device: &str, actions: &[InputAction]) -> Result<(), String> {
+        self.input.set_all(device, actions)
     }
 }
 
@@ -229,9 +257,10 @@ mod tests {
                 scale: 1.0,
                 position: (0, 0),
                 transform: Default::default(),
+                vrr_capable: false,
+                vrr: false,
             }],
-            pointers: vec![("mouse".into(), 0.0)],
-            repeat: (25, 600),
+            input: input_model(),
             ..Default::default()
         }
     }
@@ -298,9 +327,106 @@ mod tests {
             scale: 1.0,
             position: (1920, 0),
             transform: Default::default(),
+            vrr_capable: false,
+            vrr: false,
         });
         m.set_output("HEADLESS-1", &OutputAction::Remove).unwrap();
         assert_eq!(m.pending_outputs.len(), 2);
+    }
+
+    #[test]
+    fn vrr_needs_a_capable_output_and_off_is_always_queued() {
+        let mut m = model();
+        let err = m.set_output("HDMI-A-1", &OutputAction::SetVrr(true)).unwrap_err();
+        assert!(err.contains("does not support variable refresh rate"), "{err}");
+        assert!(m.pending_outputs.is_empty());
+        assert!(m.output_settings("HDMI-A-1").unwrap().contains("vrr unsupported\n"));
+        // Off is accepted (and queued, so a remembered wish is forgotten).
+        m.set_output("HDMI-A-1", &OutputAction::SetVrr(false)).unwrap();
+        assert_eq!(m.pending_outputs.len(), 1);
+        m.pending_outputs.clear();
+        m.outputs[0].vrr_capable = true;
+        assert!(m.output_settings("HDMI-A-1").unwrap().contains("vrr off\n"));
+        m.set_output("HDMI-A-1", &OutputAction::SetVrr(true)).unwrap();
+        assert!(m.outputs[0].vrr);
+        assert!(m.output_settings("HDMI-A-1").unwrap().contains("vrr on\n"));
+        assert_eq!(m.pending_outputs, vec![("HDMI-A-1".to_string(), OutputAction::SetVrr(true))]);
+    }
+
+    #[test]
+    fn vrr_in_a_mixed_configuration_is_all_or_nothing() {
+        let mut m = model();
+        let name = "HDMI-A-1".to_string();
+        let actions = [
+            (name.clone(), OutputAction::SetMode(mode(1280, 720, 60_000))),
+            (name, OutputAction::SetVrr(true)),
+        ];
+        assert!(m.set_outputs(&actions).is_err());
+        assert_eq!(m.outputs[0].mode, mode(1920, 1080, 59_940));
+        assert!(m.pending_outputs.is_empty());
+    }
+
+    #[test]
+    fn vrr_on_a_virtual_output_fails_and_off_does_nothing() {
+        let mut m = model();
+        m.outputs.push(HwOutput {
+            name: "HEADLESS-1".to_string(),
+            modes: vec![mode(1920, 1080, 60_000)],
+            mode: mode(1920, 1080, 60_000),
+            scale: 1.0,
+            position: (1920, 0),
+            transform: Default::default(),
+            vrr_capable: false,
+            vrr: false,
+        });
+        assert!(m.set_output("HEADLESS-1", &OutputAction::SetVrr(true)).unwrap_err().contains("virtual output"));
+        m.set_output("HEADLESS-1", &OutputAction::SetVrr(false)).unwrap();
+        assert!(m.pending_outputs.is_empty());
+    }
+
+    #[test]
+    fn restore_actions_undo_a_half_applied_configuration() {
+        let mut m = model();
+        m.outputs[0].vrr_capable = true;
+        m.outputs.push(HwOutput {
+            name: "DP-1".to_string(),
+            modes: vec![mode(2560, 1440, 144_000)],
+            mode: mode(2560, 1440, 144_000),
+            scale: 1.0,
+            position: (1920, 0),
+            transform: Default::default(),
+            vrr_capable: true,
+            vrr: true,
+        });
+        let before = m.outputs.clone();
+        let names = vec!["HDMI-A-1".to_string(), "DP-1".to_string()];
+        // The mode, scale and position went through; then VRR on was refused,
+        // and the backend turned it off on DP-1 as well.
+        m.set_outputs(&[
+            ("HDMI-A-1".to_string(), OutputAction::SetMode(mode(1280, 720, 60_000))),
+            ("HDMI-A-1".to_string(), OutputAction::SetScale(2.0)),
+            ("DP-1".to_string(), OutputAction::SetPosition(1280, 0)),
+        ])
+        .unwrap();
+        m.outputs[1].vrr = false;
+        m.pending_outputs.clear();
+        let restore = m.restore_actions(&before, &names);
+        assert_eq!(
+            restore,
+            vec![
+                ("HDMI-A-1".to_string(), OutputAction::SetMode(mode(1920, 1080, 59_940))),
+                ("HDMI-A-1".to_string(), OutputAction::SetScale(1.0)),
+                ("DP-1".to_string(), OutputAction::SetPosition(1920, 0)),
+                ("DP-1".to_string(), OutputAction::SetVrr(true)),
+            ]
+        );
+        // Queued like any change, they bring the model back to where it was.
+        m.set_outputs(&restore).unwrap();
+        assert_eq!(m.outputs, before);
+        assert_eq!(m.pending_outputs, restore);
+        // Nothing to undo once it is back; unknown names are skipped.
+        assert!(m.restore_actions(&before, &names).is_empty());
+        assert!(m.restore_actions(&before, &["HEADLESS-1".to_string()]).is_empty());
     }
 
     #[test]
@@ -312,26 +438,51 @@ mod tests {
         assert!(model().output_settings("x").is_none());
     }
 
+    fn input_model() -> crate::input_config::InputModel {
+        use crate::input_config::{DeviceClass, DeviceInfo, InputModel, Settings, Support, XkbNames};
+        use bsp_ipc::command::{InputOption, InputOptionKind};
+        let mut input = InputModel::new((25, 600), XkbNames::default());
+        input.added(DeviceInfo {
+            key: "event2".into(),
+            name: "mouse".into(),
+            classes: vec![DeviceClass::Pointer],
+            support: Support { kinds: vec![InputOptionKind::Accel], ..Default::default() },
+            current: Settings::from([(InputOptionKind::Accel, InputOption::Accel(0.0))]),
+            defaults: Settings::from([(InputOptionKind::Accel, InputOption::Accel(0.0))]),
+        });
+        input
+    }
+
     #[test]
-    fn input_names_start_with_keyboard() {
-        assert_eq!(model().input_names(), vec!["keyboard", "mouse"]);
+    fn input_names_list_each_device_with_its_class() {
+        assert_eq!(model().input_names(), vec!["pointer mouse"]);
     }
 
     #[test]
     fn repeat_only_on_keyboard_accel_only_on_pointers() {
+        use bsp_ipc::command::InputOption;
         let mut m = model();
-        assert!(m.set_input("mouse", &InputAction::SetRepeat { rate: 30, delay: 300 }).is_err());
-        assert!(m.set_input("keyboard", &InputAction::SetAccel(0.5)).is_err());
-        m.set_input("keyboard", &InputAction::SetRepeat { rate: 30, delay: 300 }).unwrap();
-        m.set_input("mouse", &InputAction::SetAccel(0.5)).unwrap();
-        assert_eq!(m.input_settings("keyboard").unwrap(), "rate 30\ndelay 300\n");
-        assert_eq!(m.input_settings("mouse").unwrap(), "accel 0.5\n");
-        assert_eq!(m.pending_inputs.len(), 2);
+        assert!(m.set_input("mouse", &[InputAction::SetRepeat { rate: 30, delay: 300 }]).is_err());
+        assert!(m.set_input("keyboard", &[InputAction::Set(InputOption::Accel(0.5))]).is_err());
+        m.set_input("keyboard", &[InputAction::SetRepeat { rate: 30, delay: 300 }]).unwrap();
+        m.set_input("mouse", &[InputAction::Set(InputOption::Accel(0.5))]).unwrap();
+        assert!(m.input_settings("keyboard").unwrap().starts_with("rate 30\ndelay 300\nlayout "));
+        // The device's reading until the backend re-reads it after applying.
+        assert_eq!(m.input_settings("mouse").unwrap(), "class pointer\naccel 0\n");
+        assert_eq!(m.input.pending.len(), 2);
     }
 
     #[test]
-    fn accel_out_of_range_rejected() {
+    fn one_input_command_is_all_or_nothing() {
+        use bsp_ipc::command::{InputOption, XkbField};
         let mut m = model();
-        assert!(m.set_input("mouse", &InputAction::SetAccel(2.0)).is_err());
+        // `bspc input keyboard --layout us,ru --tap on`: the tap fails, so
+        // the layout is neither stored nor queued.
+        let err = m
+            .set_input("keyboard", &[InputAction::SetXkb(XkbField::Layout, "us,ru".into()), InputAction::Set(InputOption::Tap(true))])
+            .unwrap_err();
+        assert!(err.contains("keyboard devices have no tap"), "{err}");
+        assert!(m.input.pending.is_empty());
+        assert_eq!(m.input.xkb.layout, "");
     }
 }

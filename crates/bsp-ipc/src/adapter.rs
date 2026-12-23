@@ -70,22 +70,26 @@ pub trait Adapter {
     /// command, `setxkbmap`/`xset r rate`/`xinput`'s replacement). Same
     /// "defaults to not supported" reasoning as the output methods above.
     ///
-    /// Every known input device's name, in no particular order.
+    /// One line per known input device, in no particular order: its
+    /// classes, a space, then its name (`touchpad SynPS/2 Synaptics TouchPad`).
     fn input_names(&self) -> Vec<String> {
         Vec::new()
     }
 
     /// `device`'s current settings, formatted for `Reply::Ok`, or `None`
-    /// if `device` names no known input device.
+    /// if `device` names no known input device or class.
     fn input_settings(&self, device: &str) -> Option<String> {
         let _ = device;
         None
     }
 
-    /// Applies one `bspc input` action to the named device. `Err`'s
-    /// string becomes the `Reply::Fail` message verbatim.
-    fn set_input(&mut self, device: &str, action: &InputAction) -> Result<(), String> {
-        let _ = (device, action);
+    /// Applies every action of one `bspc input` command to the named
+    /// device, validated all or nothing: if validation refuses one, none
+    /// is kept. libinput or xkb can still refuse a value when it is
+    /// applied; the command then fails, and options already applied stay.
+    /// `Err`'s string becomes the `Reply::Fail` message verbatim.
+    fn set_input(&mut self, device: &str, actions: &[InputAction]) -> Result<(), String> {
+        let _ = (device, actions);
         Err("input: not supported (no hardware input backend yet).\n".to_string())
     }
 }

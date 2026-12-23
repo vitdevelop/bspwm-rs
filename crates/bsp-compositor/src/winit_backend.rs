@@ -17,7 +17,7 @@ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::signals::{Signal, Signals};
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::wayland_server::Display;
-use smithay::reexports::winit::platform::pump_events::PumpStatus;
+use smithay::reexports::winit::event_loop::pump_events::PumpStatus;
 use smithay::utils::Transform;
 
 use bsp_core::geometry::Rect;
@@ -51,6 +51,10 @@ impl Backend for WinitData {
     fn reset_buffers(&mut self, _output: &Output) {}
     fn early_import(&mut self, _surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) {}
     fn update_led_state(&mut self, _led_state: smithay::input::keyboard::LedState) {}
+    // The host draws the cursor over the window: ask it to hide that one.
+    fn set_cursor_visible(&mut self, visible: bool) {
+        self.backend.window().set_cursor_visible(visible);
+    }
 }
 
 /// Builds the initial `bsp-core::wm::Wm`: one monitor sized to the winit
@@ -77,19 +81,19 @@ fn initial_wm(size: (i32, i32)) -> Wm {
 }
 
 /// Runs the nested compositor until the winit window is closed.
-pub fn run() {
+pub fn run() -> Result<(), crate::StartupFailed> {
     let mut event_loop: EventLoop<State<WinitData>> = match EventLoop::try_new() {
         Ok(event_loop) => event_loop,
         Err(err) => {
             tracing::error!("failed to create the event loop: {err}");
-            return;
+            return Err(crate::StartupFailed);
         }
     };
     let display: Display<State<WinitData>> = match Display::new() {
         Ok(display) => display,
         Err(err) => {
             tracing::error!("failed to create the Wayland display: {err}");
-            return;
+            return Err(crate::StartupFailed);
         }
     };
     let mut display_handle = display.handle();
@@ -98,7 +102,7 @@ pub fn run() {
         Ok(ret) => ret,
         Err(err) => {
             tracing::error!("failed to initialize the winit backend: {err}");
-            return;
+            return Err(crate::StartupFailed);
         }
     };
     // `ImportEgl::bind_wl_display` (`wl_drm` GPU buffer sharing) was
@@ -121,6 +125,7 @@ pub fn run() {
             subpixel: Subpixel::Unknown,
             make: "bspwm-rs".into(),
             model: "nested".into(),
+            serial_number: "Unknown".into(),
         },
     );
     output.create_global::<State<WinitData>>(&display_handle);
@@ -143,7 +148,7 @@ pub fn run() {
         Ok(source) => source,
         Err(err) => {
             tracing::error!("failed to create the Wayland listening socket: {err}");
-            return;
+            return Err(crate::StartupFailed);
         }
     };
     let socket_name = socket_source.socket_name().to_string_lossy().into_owned();
@@ -154,7 +159,7 @@ pub fn run() {
         })
     {
         tracing::error!("failed to register the Wayland socket with the event loop: {err}");
-        return;
+        return Err(crate::StartupFailed);
     }
     // SAFETY: `display` is moved into the `Generic` source below and is
     // not touched again outside `dispatch_clients`, which Smithay
@@ -178,7 +183,7 @@ pub fn run() {
         )
     {
         tracing::error!("failed to register the Wayland display with the event loop: {err}");
-        return;
+        return Err(crate::StartupFailed);
     }
 
     tracing::info!(socket = socket_name, "listening on Wayland socket");
@@ -215,7 +220,7 @@ pub fn run() {
         .update_formats(state.backend_data.backend.renderer().shm_formats());
     state.space.map_output(&output, (0, 0));
     crate::session_lock::output_added(&state, &output);
-    crate::ipc::init(&mut state);
+    crate::ipc::init(&mut state)?;
     // bspwm: `run_config()` is called right after the control socket
     // starts listening (`src/bspwm.c` `main()`) and before the main
     // loop begins, since `bspwmrc` typically issues `bspc` commands
@@ -259,6 +264,8 @@ pub fn run() {
             WinitEvent::Input(event) => {
                 crate::input::process_input_event(&mut state, event, &output)
             }
+            // The release of a key held then never comes.
+            WinitEvent::Focus(false) => state.hotkey_repeat.stop(),
             _ => (),
         });
 
@@ -328,4 +335,5 @@ pub fn run() {
             let _ = display_handle.flush_clients();
         }
     }
+    Ok(())
 }

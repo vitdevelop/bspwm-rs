@@ -23,10 +23,15 @@ mod bspwmrc;
 mod spawn;
 mod constraints;
 mod cursor;
+mod cursor_hide;
 #[cfg(feature = "real")]
 mod devices;
 #[cfg(any(feature = "real", test))]
 mod edid;
+#[cfg(feature = "real")]
+mod drm_lease;
+#[cfg(feature = "real")]
+mod explicit_sync;
 mod ext_capture;
 mod export_dmabuf;
 mod extras;
@@ -36,6 +41,11 @@ mod hardware;
 mod headless;
 mod hotkeys;
 mod input;
+// Devices come and go only on the DRM backend.
+#[cfg_attr(not(feature = "real"), allow(dead_code))]
+mod input_config;
+#[cfg(feature = "real")]
+mod libinput_config;
 mod layers;
 #[cfg_attr(not(feature = "real"), allow(dead_code))]
 mod lifecycle;
@@ -43,6 +53,7 @@ mod ipc;
 mod output_management;
 mod output_power;
 mod pointer_action;
+mod pointer_warp;
 mod protocols;
 mod render;
 mod screencopy;
@@ -53,6 +64,7 @@ mod taskbar;
 mod tearing;
 mod toplevel_icon;
 mod toplevel_drag;
+mod virtual_keyboard;
 mod virtual_pointer;
 mod workspaces;
 mod xwayland;
@@ -76,7 +88,11 @@ compile_error!(
     "bsp-compositor: build with exactly one of `nested`/`real` at a time for now, not both (docs/design.md roadmap, the hardware backend)"
 );
 
-fn main() {
+/// A start-up step failed (the reason is already logged): the process exits
+/// with status 1, as bspwm's `err()` does (`src/helpers.c`).
+pub struct StartupFailed;
+
+fn main() -> std::process::ExitCode {
     // Run as the lazy-start shim when invoked through the `Xwayland` symlink.
     xwayland::run_shim_if_invoked();
 
@@ -97,10 +113,13 @@ fn main() {
     }));
 
     #[cfg(feature = "nested")]
-    winit_backend::run();
+    let started = winit_backend::run();
     #[cfg(feature = "real")]
-    udev_backend::run();
+    let started = udev_backend::run();
     xwayland::remove_shim_dir();
+    if started.is_err() {
+        return std::process::ExitCode::FAILURE;
+    }
 
     // `bspc quit STATUS`: the compositor's own exit status (bspwm: `bspwm.c`'s
     // `exit_status`).
@@ -108,4 +127,5 @@ fn main() {
     if status != 0 {
         std::process::exit(status);
     }
+    std::process::ExitCode::SUCCESS
 }

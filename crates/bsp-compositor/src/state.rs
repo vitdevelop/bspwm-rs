@@ -27,7 +27,6 @@ use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::{ShmHandler, ShmState};
-use smithay::{delegate_compositor, delegate_output, delegate_seat, delegate_shm};
 
 use crate::adapter::WindowAdapter;
 
@@ -137,6 +136,13 @@ pub trait Backend {
     /// polling (idle = zero wakeups); the nested backend redraws every
     /// event-loop turn anyway, so the default is a no-op.
     fn queue_redraw(&mut self) {}
+    /// The cursor was hidden or shown (`crate::cursor_hide`). Backends that
+    /// draw the cursor themselves just stop producing it (the next frame is
+    /// queued by the caller); the nested backend asks the host to hide its
+    /// own cursor over the window. Default: nothing more to do.
+    fn set_cursor_visible(&mut self, visible: bool) {
+        let _ = visible;
+    }
     /// Imports a client's `linux-dmabuf` buffer into the renderer so it
     /// can be drawn later; `false` refuses it. Only backends that
     /// advertise the `zwp_linux_dmabuf_v1` global are ever asked, so the
@@ -154,11 +160,36 @@ pub trait Backend {
         let _ = (output, mode);
         Err("output: mode switching is not supported by this backend.\n".to_string())
     }
-    /// Sets pointer acceleration (`bspc input DEVICE -a`) on the named
-    /// device. The default rejects, like [`Backend::set_output_mode`].
-    fn set_pointer_accel(&mut self, device: &str, accel: f64) -> Result<(), String> {
-        let _ = (device, accel);
-        Err("input: pointer acceleration is not supported by this backend.\n".to_string())
+    /// Turns variable refresh rate (adaptive sync) on or off for `output`
+    /// (`bspc output --vrr`, `wlr-output-management` `set_adaptive_sync`).
+    /// The wish is remembered by output name, so it comes back when the
+    /// connector is plugged in again. Returns whether variable refresh rate
+    /// is on afterwards (what the backend really has, also when the request
+    /// is refused) and `Err` with the failure reply for a refused request;
+    /// the caller writes the first into `HwOutput::vrr`. The default (nested
+    /// backend) never has it on: `off` succeeds and does nothing, `on` is
+    /// refused (only DRM can).
+    fn set_output_vrr(&mut self, output: &smithay::output::Output, on: bool) -> (bool, Result<(), String>) {
+        let _ = output;
+        if on {
+            (false, Err("output: variable refresh rate needs the DRM backend.\n".to_string()))
+        } else {
+            (false, Ok(()))
+        }
+    }
+    /// Sets one libinput option (`bspc input DEVICE --tap on`) on the
+    /// device whose key (`crate::input_config::DeviceInfo::key`) is
+    /// `key`. The default rejects: the nested backend has no libinput
+    /// devices (and lists none, so nothing is ever queued for it).
+    fn configure_input(&mut self, key: &str, option: &bsp_ipc::command::InputOption) -> Result<(), String> {
+        let _ = (key, option);
+        Err("input: device settings are not supported by this backend.\n".to_string())
+    }
+    /// The current libinput values of the device `key`, re-read after a
+    /// change; `None` if the backend has no such device (the default).
+    fn input_current(&self, key: &str) -> Option<crate::input_config::Settings> {
+        let _ = key;
+        None
     }
 }
 
@@ -252,6 +283,8 @@ pub struct State<Bd: Backend + 'static> {
     pub seat: Seat<State<Bd>>,
     pub pointer: PointerHandle<State<Bd>>,
     pub cursor_status: CursorImageStatus,
+    /// Whether the cursor is drawn (`crate::cursor_hide`).
+    pub cursor_hide: crate::cursor_hide::CursorHide,
 
     /// The `bsp-core` window manager state: monitors, desktops, trees.
     pub wm: bsp_core::wm::Wm,
@@ -269,8 +302,21 @@ pub struct State<Bd: Backend + 'static> {
     /// outcome indexes into this `Vec`.
     pub hotkeys: Vec<bsp_hotkeys::config::LoadedHotkey>,
     /// The chord-chain state machine driven by every keyboard event
-    /// (`crate::hotkeys::process_key`).
+    /// (`crate::hotkeys::filter`) and every bound pointer button
+    /// (`crate::hotkeys::button`, `crate::hotkeys::wheel`).
     pub hotkey_matcher: bsp_hotkeys::matcher::Matcher,
+    /// Every gesture and switch binding loaded from sxhkdrc, in the order
+    /// `trigger_matcher` was built from (its `Fire { index }` and
+    /// `switch` results index into this `Vec`).
+    pub triggers: Vec<bsp_hotkeys::config::LoadedTrigger>,
+    /// Gesture recognition, the swallow decision for the gesture in
+    /// progress, and the switch bindings (`crate::hotkeys::gesture`,
+    /// `crate::hotkeys::switch`).
+    pub trigger_matcher: bsp_hotkeys::trigger::TriggerMatcher,
+    /// The bindings as read from sxhkdrc, before `Hyper`/`Meta` were
+    /// rewritten to real modifiers: what `crate::hotkeys::keymap_changed`
+    /// resolves again for a new keymap, without reading the file.
+    pub hotkeys_as_loaded: bsp_hotkeys::config::Bindings,
     /// `bspc config hotkeys_inline_bspc` (`docs/bsp-hotkeys.md` "Binding
     /// execution"): `true` runs a [`bsp_hotkeys::dispatch::Dispatch::InlineBspc`]
     /// binding straight through `bsp-ipc`'s executor in-process; `false`
@@ -291,6 +337,31 @@ pub struct State<Bd: Backend + 'static> {
     /// their release is not forwarded either, or the client would see a release
     /// with no press.
     pub swallowed_buttons: std::collections::HashSet<u32>,
+    /// Where each held key's press went, by keycode (`crate::hotkeys::filter`):
+    /// its release goes the same way, across reloads, locks and keymap changes
+    /// (`bsp_hotkeys::route`).
+    pub hotkey_keys: bsp_hotkeys::route::Pairing,
+    /// The hotkey whose key is held down, run again at the key repeat rate.
+    pub hotkey_repeat: crate::hotkeys::HotkeyRepeat,
+    /// What each key sets in the modifier state, read from the seat keymap
+    /// per keycode and layout (`crate::hotkeys::KeyModsCache`): whether
+    /// `crate::hotkeys::filter` treats it as a modifier key, and the
+    /// modifiers it is matched without. Emptied by
+    /// `crate::hotkeys::keymap_changed`.
+    pub hotkey_key_mods: crate::hotkeys::KeyModsCache,
+    /// The same for pointer buttons, by evdev code, as decided by sxhkdrc
+    /// `buttonN` bindings (`crate::hotkeys::button`); a withheld press is also
+    /// in `swallowed_buttons`.
+    pub hotkey_buttons: bsp_hotkeys::route::Pairing,
+    /// Wheel movement short of a whole notch, for `button4`..`button7`
+    /// bindings (`crate::hotkeys::wheel`).
+    pub wheel_steps: bsp_hotkeys::route::WheelSteps,
+    /// Hotkey commands in key order, held while a synchronous (`;`) command
+    /// runs (`crate::hotkeys::run_command`).
+    pub hotkey_commands: bsp_hotkeys::dispatch::CommandQueue<crate::hotkeys::QueuedCommand>,
+    /// Where a synchronous hotkey command's reaper thread reports its exit;
+    /// made on first use (`crate::hotkeys::sync_exit_sender`).
+    pub sync_exit_tx: Option<smithay::reexports::calloop::channel::Sender<u64>>,
     /// `sync_wayland_from_core` is wanted: it runs once, after the event-loop
     /// turn or before the next input event (`shell::run_deferred_sync`).
     pub sync_pending: bool,
@@ -307,6 +378,10 @@ pub struct State<Bd: Backend + 'static> {
     pub last_periodic_sync: Option<std::time::Instant>,
     /// See `last_periodic_sync`.
     pub periodic_timer_armed: bool,
+    /// Surfaces with unsignalled explicit-sync acquire points, given up all
+    /// at once when the primary GPU goes (`crate::explicit_sync`).
+    #[cfg(feature = "real")]
+    pub sync_waits: crate::explicit_sync::Waiting,
 
     /// The backend: `crate::winit_backend::WinitData` (nested, cargo
     /// feature `nested`) or `crate::udev_backend::DrmData` (real
@@ -340,7 +415,7 @@ impl<Bd: Backend + 'static> State<Bd> {
         handle: LoopHandle<'static, State<Bd>>,
         backend_data: Bd,
         wm: bsp_core::wm::Wm,
-        hotkeys: Vec<bsp_hotkeys::config::LoadedHotkey>,
+        hotkeys: bsp_hotkeys::config::Bindings,
     ) -> Self {
         let protocols = crate::protocols::Protocols::new(&display_handle, handle.clone());
         let compositor_state = CompositorState::new::<Self>(&display_handle);
@@ -362,7 +437,10 @@ impl<Bd: Backend + 'static> State<Bd> {
             tracing::error!("failed to initialize the keyboard: {err}");
         }
 
+        let hotkeys_as_loaded = hotkeys.clone();
+        let bsp_hotkeys::config::Bindings { hotkeys, triggers } = hotkeys;
         let hotkey_matcher = crate::hotkeys::build_matcher(&hotkeys);
+        let trigger_matcher = bsp_hotkeys::trigger::TriggerMatcher::new(&triggers);
 
         State {
             display_handle,
@@ -384,22 +462,35 @@ impl<Bd: Backend + 'static> State<Bd> {
             seat,
             pointer,
             cursor_status: CursorImageStatus::default_named(),
+            cursor_hide: crate::cursor_hide::CursorHide::default(),
             wm,
             registry: bsp_ipc::registry::NodeRegistry::new(),
             adapter: WindowAdapter::new(),
             subscribers: bsp_ipc::server::Subscribers::new(),
             hotkeys,
             hotkey_matcher,
+            triggers,
+            trigger_matcher,
+            hotkeys_as_loaded,
             hotkeys_inline_bspc: true,
             pointer_settings: crate::pointer_action::PointerSettings::default(),
             supervised: std::collections::HashMap::new(),
             swallowed_buttons: std::collections::HashSet::new(),
+            hotkey_keys: bsp_hotkeys::route::Pairing::default(),
+            hotkey_repeat: crate::hotkeys::HotkeyRepeat::default(),
+            hotkey_key_mods: crate::hotkeys::KeyModsCache::default(),
+            hotkey_buttons: bsp_hotkeys::route::Pairing::default(),
+            wheel_steps: bsp_hotkeys::route::WheelSteps::default(),
+            hotkey_commands: bsp_hotkeys::dispatch::CommandQueue::default(),
+            sync_exit_tx: None,
             sync_pending: false,
             warp_from: None,
             pending_replies: Vec::new(),
             ipc_flush_armed: false,
             last_periodic_sync: None,
             periodic_timer_armed: false,
+            #[cfg(feature = "real")]
+            sync_waits: crate::explicit_sync::Waiting::default(),
             backend_data,
         }
     }
@@ -429,6 +520,14 @@ impl<Bd: Backend + 'static> CompositorHandler for State<Bd> {
         }
     }
 
+    fn new_surface(&mut self, surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) {
+        // Explicit sync: a commit waits for its buffer's acquire point.
+        #[cfg(feature = "real")]
+        crate::explicit_sync::add_acquire_hook::<Bd>(surface);
+        #[cfg(not(feature = "real"))]
+        let _ = surface;
+    }
+
     fn commit(
         &mut self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -439,14 +538,12 @@ impl<Bd: Backend + 'static> CompositorHandler for State<Bd> {
         self.backend_data.queue_redraw();
     }
 }
-delegate_compositor!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> ShmHandler for State<Bd> {
     fn shm_state(&self) -> &ShmState {
         &self.shm_state
     }
 }
-delegate_shm!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> smithay::wayland::dmabuf::DmabufHandler for State<Bd> {
     fn dmabuf_state(&mut self) -> &mut smithay::wayland::dmabuf::DmabufState {
@@ -467,10 +564,12 @@ impl<Bd: Backend + 'static> smithay::wayland::dmabuf::DmabufHandler for State<Bd
         }
     }
 }
-smithay::delegate_dmabuf!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> OutputHandler for State<Bd> {}
-delegate_output!(@<Bd: Backend + 'static> State<Bd>);
+
+// Every Smithay protocol's `Dispatch`/`GlobalDispatch`; the protocols written in
+// this crate implement those traits for `State` themselves.
+smithay::delegate_dispatch2!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> SelectionHandler for State<Bd> {
     type SelectionUserData = ();
@@ -500,8 +599,8 @@ impl<Bd: Backend + 'static> SelectionHandler for State<Bd> {
 
 impl<Bd: Backend + 'static> SeatHandler for State<Bd> {
     type KeyboardFocus = crate::focus::FocusTarget;
-    type PointerFocus = smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-    type TouchFocus = smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+    type PointerFocus = crate::focus::PointerSurface;
+    type TouchFocus = crate::focus::PointerSurface;
 
     fn seat_state(&mut self) -> &mut SeatState<State<Bd>> {
         &mut self.seat_state
@@ -529,10 +628,13 @@ impl<Bd: Backend + 'static> SeatHandler for State<Bd> {
     }
 
     fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: LedState) {
+        // The lights show the real keyboards' locks, not a virtual one's.
+        if self.protocols.virtual_keyboards.is_active() {
+            return;
+        }
         self.backend_data.update_led_state(led_state);
     }
 }
-delegate_seat!(@<Bd: Backend + 'static> State<Bd>);
 
 /// Exports what desktop portals and session tooling look for, so programs
 /// started from `bspwmrc` inherit it: `XDG_CURRENT_DESKTOP=bspwm-rs` (how
@@ -604,5 +706,40 @@ pub fn insert_client(display_handle: &DisplayHandle, stream: std::os::unix::net:
     let mut display_handle = display_handle.clone();
     if let Err(err) = display_handle.insert_client(stream, Arc::new(ClientState::default())) {
         tracing::warn!("failed to add Wayland client: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A backend with only the required methods, to test the defaults.
+    struct Bare;
+
+    impl Backend for Bare {
+        fn seat_name(&self) -> String {
+            "seat0".to_string()
+        }
+        fn reset_buffers(&mut self, _: &smithay::output::Output) {}
+        fn early_import(&mut self, _: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) {}
+        fn update_led_state(&mut self, _: LedState) {}
+    }
+
+    #[test]
+    fn default_vrr_off_is_a_no_op_and_on_is_refused() {
+        let output = smithay::output::Output::new(
+            "WL-1".to_string(),
+            smithay::output::PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: "test".to_string(),
+                model: "test".to_string(),
+                serial_number: "test".to_string(),
+            },
+        );
+        assert_eq!(Bare.set_output_vrr(&output, false), (false, Ok(())));
+        let (now, result) = Bare.set_output_vrr(&output, true);
+        assert!(!now);
+        assert!(result.is_err_and(|msg| msg.contains("DRM backend")));
     }
 }

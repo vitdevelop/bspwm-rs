@@ -3081,8 +3081,10 @@ fn exec_output<A: Adapter>(
     Reply::Ok(String::new())
 }
 
-/// `bspc input` — see `Command::Input`. Mirrors `exec_output` exactly,
-/// one layer down (`Adapter`'s input methods instead of its output ones).
+/// `bspc input` — see `Command::Input`. Mirrors `exec_output`, one layer
+/// down (`Adapter`'s input methods instead of its output ones), except
+/// that the actions are handed over together: `Adapter::set_input` keeps
+/// all of them or none.
 fn exec_input<A: Adapter>(
     ctx: &mut ExecCtx<A>,
     device: Option<&str>,
@@ -3102,12 +3104,10 @@ fn exec_input<A: Adapter>(
             None => Reply::Fail(format!("input: unknown device '{device}'.\n")),
         };
     }
-    for action in actions {
-        if let Err(msg) = ctx.adapter.set_input(device, action) {
-            return Reply::Fail(msg);
-        }
+    match ctx.adapter.set_input(device, actions) {
+        Ok(()) => Reply::Ok(String::new()),
+        Err(msg) => Reply::Fail(msg),
     }
-    Reply::Ok(String::new())
 }
 
 fn set_setting<A: Adapter>(
@@ -3370,6 +3370,18 @@ fn set_setting<A: Adapter>(
             }
             ctx.wm.settings.ignore_ewmh_fullscreen = t;
         }
+        "cursor_hide_on_typing" => {
+            ctx.wm.settings.cursor_hide_on_typing = match crate::value::parse_bool(value) {
+                Some(b) => b,
+                None => return Reply::Fail(format!("config: {name}: Invalid value: '{value}'.\n")),
+            };
+        }
+        "cursor_hide_timeout" => {
+            let Ok(v) = value.parse::<u32>() else {
+                return Reply::Fail(format!("config: {name}: Invalid value: '{value}'.\n"));
+            };
+            ctx.wm.settings.cursor_hide_timeout = v;
+        }
         "mapping_events_count" => {
             let Ok(v) = value.parse::<i8>() else {
                 return Reply::Fail(format!("config: {name}: Invalid value: '{value}'.\n"));
@@ -3524,6 +3536,8 @@ fn get_setting<A: Adapter>(ctx: &ExecCtx<A>, target: Option<Coordinates>, monito
             (true, true) => "enter,exit".to_string(),
         },
         "mapping_events_count" => format!("{}", s.mapping_events_count),
+        "cursor_hide_on_typing" => bool_str(s.cursor_hide_on_typing),
+        "cursor_hide_timeout" => format!("{}", s.cursor_hide_timeout),
         _ => return Reply::Fail(format!("config: Unknown setting: '{name}'.\n")),
     };
     Reply::Ok(format!("{out}\n"))
@@ -4702,6 +4716,17 @@ mod tests {
     }
 
     #[test]
+    fn output_vrr_goes_to_the_adapter() {
+        let (mut wm, mut registry, mut adapter) = fixture();
+        let (reply, events) = run(&mut wm, &mut registry, &mut adapter, "output eDP-1 --vrr on");
+        assert_eq!(
+            reply,
+            Reply::Fail("output: not supported (no hardware output backend yet).\n".to_string())
+        );
+        assert!(events.is_empty());
+    }
+
+    #[test]
     fn input_bare_lists_the_adapters_known_devices() {
         let (mut wm, mut registry, mut adapter) = fixture();
         let (reply, _) = run(&mut wm, &mut registry, &mut adapter, "input");
@@ -4948,6 +4973,8 @@ mod tests {
             ("external_rules_command", "/bin/true", "/bin/true", ""),
             ("mapping_events_count", "3", "3", "300"),
             ("remove_disabled_monitors", "true", "true", "x"),
+            ("cursor_hide_on_typing", "on", "true", "x"),
+            ("cursor_hide_timeout", "1500", "1500", "-1"),
         ] {
             let (reply, _) = run(&mut wm, &mut registry, &mut adapter, &format!("config {key} {good}"));
             assert_eq!(reply, Reply::Ok(String::new()), "{key}");

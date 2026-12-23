@@ -14,6 +14,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Serial, Size};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::shell::xdg::dialog::ToplevelDialogHint;
 use smithay::wayland::shell::xdg::{
     Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
     XdgToplevelSurfaceData,
@@ -88,11 +89,6 @@ impl<Bd: Backend + 'static> XdgShellHandler for State<Bd> {
         // A click outside a grabbing popup dismisses it (`dismiss_grabbed_popups`);
         // the popup does not take the keyboard or pointer for itself.
         self.grabbed_popups.push(surface);
-        // No popup grabs yet (`docs/bsp-compositor.md`'s module table has
-        // no popup-input-grab entry for the nested compositor): a popup still shows and
-        // positions correctly, it just cannot yet take an implicit
-        // pointer/keyboard grab that auto-dismisses it on an outside
-        // click.
     }
 
     fn ack_configure(&mut self, _surface: WlSurface, _configure: Configure) {}
@@ -151,7 +147,6 @@ fn toplevel_title(surface: &ToplevelSurface) -> String {
     })
     .unwrap_or_default()
 }
-smithay::delegate_xdg_shell!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> State<Bd> {
     /// The managed `Window` of `surface`, if any: one shown in the space, or
@@ -209,32 +204,30 @@ impl<Bd: Backend + 'static> State<Bd> {
     }
 }
 
-/// A toplevel's first `commit`: reads `app_id`/title, matches `bspc rule`
-/// entries against them, and inserts a new client node into the focused
-/// monitor's focused desktop's tree — anchored at the desktop's current
-/// focus, split per any matched `split_dir`/`split_ratio` — arranges, and
-/// applies the rest of the matched consequence (layer, state, hidden,
-/// sticky, private, locked, marked, border, focus). Mirrors bspwm's
-/// `manage_window()`.
+/// A toplevel's first `commit`: reads `app_id`/title and the window's own
+/// hints (modal, fullscreen, parent, fixed size) and hands it to
+/// [`map_new_window`], which matches `bspc rule` entries and puts it into
+/// the tree through `bsp_ipc::exec::manage_window` — the rule's
+/// `monitor=`/`desktop=`/`node=` target (else the focused desktop's focused
+/// node), `split_dir`/`split_ratio`, `rectangle=`, `center=`,
+/// `honor_size_hints=`, state, layer, flags, border, `focus=` and
+/// `follow=`. Mirrors bspwm's `manage_window()`.
 ///
-/// `monitor=`/`desktop=`/`node=`/`rectangle=`/`honor_size_hints=`
-/// targeting is not applied (`docs/bsp-ipc.md`'s IPC progress: not
-/// retained in structured form yet), so every window still lands on the
-/// monitor/desktop it would have without any rule. `manage=false` is not
-/// applied either: bspwm's `manage=false` maps the X11 window exactly
-/// where the client itself put it, with no WM involvement at all
-/// (`src/window.c` `manage_window()`'s `!csq->manage` branch calling only
-/// `window_show()`) — a raw client-controlled position xdg-shell has no
-/// equivalent for, so honoring it needs its own placement policy decision
-/// rather than an improvised default position (hard rule 7). Every window
-/// is managed unconditionally until that is decided.
+/// `manage=false` is not applied to an `xdg_toplevel`: bspwm's
+/// `manage=false` maps the X11 window exactly where the client itself put
+/// it, with no WM involvement at all (`src/window.c` `manage_window()`'s
+/// `!csq->manage` branch calling only `window_show()`) — a raw
+/// client-controlled position xdg-shell has no equivalent for, so honoring
+/// it needs its own placement policy decision rather than an improvised
+/// default position (hard rule 7). An X11 window does have one and is
+/// shown unmanaged (`crate::xwayland::map_unmanaged`).
 fn map_new_toplevel<Bd: Backend + 'static>(state: &mut State<Bd>, toplevel: ToplevelSurface) {
     let (app_id, title, modal) = with_states(toplevel.wl_surface(), |states| {
         states
             .data_map
             .get::<XdgToplevelSurfaceData>()
             .and_then(|data| data.lock().ok())
-            .map(|d| (d.app_id.clone().unwrap_or_default(), d.title.clone().unwrap_or_default(), d.modal))
+            .map(|d| (d.app_id.clone().unwrap_or_default(), d.title.clone().unwrap_or_default(), d.dialog_hint == ToplevelDialogHint::Modal))
             .unwrap_or_default()
     });
     // A modal dialog (`xdg_dialog_v1`) floats centred, like an X11 dialog
@@ -358,8 +351,11 @@ fn map_new_window_with<Bd: Backend + 'static>(
     // to maximum, a Java dialog): at no position, so it is centred, as bspwm
     // centres an X11 window that asked for none.
     let geometry = match window.x11_surface() {
-        Some(x11) => Some(x11.geometry()).filter(|g| g.size.w > 0 && g.size.h > 0).map(|g| {
-            bsp_core::geometry::Rect { x: g.loc.x, y: g.loc.y, width: g.size.w, height: g.size.h }
+        Some(x11) => Some(crate::xwayland::visible_rect(x11)).filter(|g| g.size.w > 0 && g.size.h > 0).map(|g| {
+            // An X window at 0,0 asked for no place, however wide its shadows are.
+            let asked = x11.last_configure().loc;
+            let (x, y) = if (asked.x, asked.y) == (0, 0) { (0, 0) } else { (g.loc.x, g.loc.y) };
+            bsp_core::geometry::Rect { x, y, width: g.size.w, height: g.size.h }
         }),
         None => size_hints.min.filter(|min| Some(*min) == size_hints.max && min.0 > 0 && min.1 > 0).map(|(w, h)| bsp_core::geometry::Rect::new(0, 0, w, h)),
     };
@@ -595,11 +591,14 @@ pub(crate) fn window_size_hints(window: &Window) -> bsp_core::node::SizeHints {
             }
         });
     }
-    if let Some(hints) = window.x11_surface().and_then(|x11| x11.size_hints()) {
+    if let Some((x11, hints)) = window.x11_surface().and_then(|x11| x11.size_hints().map(|hints| (x11, hints))) {
+        // They count the shadows the client draws around itself; a node does not.
+        let frame = x11.frame_extents();
+        let inner = |(w, h): (i32, i32)| positive((w - frame.left - frame.right, h - frame.top - frame.bottom));
         return bsp_core::node::SizeHints {
-            min: hints.min_size.and_then(positive),
-            max: hints.max_size.and_then(positive),
-            base: hints.base_size.and_then(positive),
+            min: hints.min_size.and_then(inner),
+            max: hints.max_size.and_then(inner),
+            base: hints.base_size.and_then(inner),
             inc: hints.size_increment.filter(|&(w, h)| w > 0 && h > 0),
             aspect: hints.aspect.map(|(min, max)| ((min.numerator, min.denominator), (max.numerator, max.denominator))),
         };
@@ -767,7 +766,19 @@ fn set_x11_shown(window: &Window, shown: bool) {
         return;
     }
     hidden.0.set(!shown);
-    if let Err(err) = x11.set_mapped(shown) {
+    // Smithay marks an unmapped window withdrawn, as if the client had closed it,
+    // and one flagged hidden iconic: so the flag goes on after the unmap, and off
+    // before the map. `set_hidden` leaves its `WM_STATE` unsent (it flushes
+    // before writing it), so a request that does flush follows: the current
+    // geometry again.
+    let result = if shown {
+        x11.set_hidden(false).map_err(Into::into).and_then(|()| x11.set_mapped(true))
+    } else {
+        x11.set_mapped(false).and_then(|()| x11.set_hidden(true).map_err(Into::into)).and_then(|()| x11.configure(None))
+    };
+    // The flag rewrote `_NET_WM_STATE`: what bspwm would say goes back.
+    crate::xwayland::republish_state(window);
+    if let Err(err) = result {
         tracing::debug!(shown, "cannot map or unmap an X11 window: {err}");
     }
 }
@@ -932,15 +943,17 @@ fn sync_one_window<Bd: Backend + 'static>(
         );
         // A fullscreen game that changed the video mode keeps the size Xwayland
         // emulates (and scales up itself) instead of being stretched.
-        if want_fullscreen && x11.geometry() != target {
+        // Shadows the client draws itself (GTK) go outside the slot.
+        let frame = x11.frame_extents();
+        if want_fullscreen && x11.last_configure() != target + frame {
             let emulated = state.emulated_size_cached(x11.window_id());
-            tracing::debug!(class = x11.class(), geometry = ?x11.geometry(), ?target, ?emulated, "fullscreen X11 window differs from its slot");
+            tracing::debug!(class = x11.class(), geometry = ?x11.last_configure(), ?target, ?emulated, "fullscreen X11 window differs from its slot");
             if let Some((w, h)) = emulated.filter(|&(w, h)| w <= target.size.w && h <= target.size.h) {
                 target.size = (w, h).into();
             }
         }
-        if x11.geometry() != target {
-            if let Err(err) = x11.configure(target) {
+        if x11.last_configure() != target + frame {
+            if let Err(err) = x11.configure(target + frame) {
                 tracing::debug!("cannot configure an X11 window: {err}");
             }
         }

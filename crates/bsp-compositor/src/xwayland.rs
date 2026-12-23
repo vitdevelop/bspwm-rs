@@ -43,14 +43,27 @@
 //! ignore_ewmh_struts` is set. Smithay does not offer window properties it
 //! does not know, so the property is read over a short-lived second X
 //! connection when the window maps; a strut set or changed later is not seen.
-//! `_NET_ACTIVE_WINDOW` on the root window is kept current by Smithay; *requests*
-//! to activate a window (`wmctrl -a`) never reach an `XwmHandler`, so they are
-//! ignored.
+//! `_NET_ACTIVE_WINDOW` on the root window is kept current by Smithay, which
+//! names managed windows only. (Smithay 0.7 also wrote the root window's own id
+//! when the X focus was there; Wine 11 believed it and minimised a game that was
+//! starting, which showed as a black screen.) *Requests* to activate a window
+//! (`wmctrl -a`) reach `XwmHandler::active_window_request`, which is not
+//! implemented here, so they are ignored.
 //!
 //! **Hard-rule note:** `XwmHandler::xwm_state` must return an `&mut X11Wm`
-//! unconditionally, so it panics if called with no window manager running;
-//! Smithay only calls it from the WM's own event source, which exists only
-//! while `X11Wm` does (the field is cleared in `disconnected`).
+//! unconditionally, so it can only panic if there is none for the id it is
+//! asked for. Smithay asks from two places without checking that the id is
+//! alive:
+//!
+//! - the window manager's own event source, which does *not* go away with the
+//!   `X11Wm`: it lives until the X connection closes, and dropping an `X11Wm`
+//!   itself makes the X server send one more event (its helper window is
+//!   destroyed). So a window manager whose `Xwayland` is stopped is kept
+//!   (`XWaylandState::stopped`) until its `disconnected`, the last thing that
+//!   source ever reports;
+//! - the commit hook of the server's Wayland surfaces. So that Wayland client is
+//!   disconnected (`restart` removes the `XWayland` source) before its
+//!   window manager is dropped, and at once if the window manager cannot start.
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -59,6 +72,7 @@ use crate::xworker::{Job, Reply, X11Extra, XWorker};
 
 use smithay::desktop::Window;
 use smithay::reexports::calloop::RegistrationToken;
+use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Rectangle};
 use smithay::wayland::selection::data_device::{
@@ -85,6 +99,12 @@ pub struct XWaylandState {
     token: Option<RegistrationToken>,
     /// The window manager connected to it.
     xwm: Option<X11Wm>,
+    /// The X connection of `xwm` has closed (`disconnected`): it reports
+    /// nothing more.
+    xwm_disconnected: bool,
+    /// Window managers of stopped instances whose X connection has not closed
+    /// yet: their events still arrive and need them (the module's hard-rule note).
+    stopped: Vec<X11Wm>,
     /// The size Xwayland emulates per window, as the X worker last reported it
     /// (asked again when a window reconfigures); `shell::sync_one_window` reads it
     /// on every sync.
@@ -369,6 +389,7 @@ fn spawn<Bd: Backend + 'static>(state: &mut State<Bd>) -> bool {
         &state.display_handle,
         state.xwayland.display,
         [("PATH", path)],
+        std::iter::empty::<&str>(),
         true,
         std::process::Stdio::null(),
         std::process::Stdio::null(),
@@ -395,13 +416,21 @@ fn spawn<Bd: Backend + 'static>(state: &mut State<Bd>) -> bool {
     let inserted = state.handle.insert_source(xwayland, move |event, _, state| match event {
         XWaylandEvent::Ready { x11_socket, display_number } => {
             tracing::info!(display_number, "Xwayland is ready; connecting the window manager");
-            match X11Wm::start_wm(state.handle.clone(), x11_socket, client.clone()) {
+            match X11Wm::start_wm(state.handle.clone(), &state.display_handle, x11_socket, client.clone()) {
                 Ok(xwm) => {
                     state.xwayland.xwm = Some(xwm);
+                    state.xwayland.xwm_disconnected = false;
                     // A client that connects without ever showing a window must not keep it up forever.
                     schedule_idle_stop(state);
                 }
-                Err(err) => tracing::warn!("cannot start the X11 window manager: {err}"),
+                Err(err) => {
+                    tracing::warn!("cannot start the X11 window manager: {err}");
+                    // Nothing can manage its windows, and once `start_wm` has given
+                    // its Wayland client an id, a commit of that client asks for the
+                    // window manager there is not: disconnect it now.
+                    state.display_handle.backend_handle().kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                    restart_later(state);
+                }
             }
         }
         XWaylandEvent::Error => {
@@ -434,7 +463,18 @@ fn spawn_after<Bd: Backend + 'static>(state: &mut State<Bd>, delay: std::time::D
 /// display until it has exited.
 fn restart<Bd: Backend + 'static>(state: &mut State<Bd>) {
     tracing::info!("Xwayland finished; the next X11 client starts it again");
-    state.xwayland.xwm = None;
+    // Dropping the `XWayland` handle releases the display's lock file and
+    // sockets and disconnects the server's Wayland client, which ends it. Before
+    // the `X11Wm` goes: that client's commits ask for it.
+    if let Some(token) = state.xwayland.token.take() {
+        state.handle.remove(token);
+    }
+    if let Some(xwm) = state.xwayland.xwm.take() {
+        // Not dropped while its connection is open (the module's hard-rule note).
+        if !state.xwayland.xwm_disconnected {
+            state.xwayland.stopped.push(xwm);
+        }
+    }
     state.xwayland.selection_owned = false;
     // The worker's connection is to the instance that is going away (and would keep a
     // dormant one from being started by anything but a client): drop it, a new worker
@@ -449,11 +489,6 @@ fn restart<Bd: Backend + 'static>(state: &mut State<Bd>) {
     if let Some(token) = state.xwayland.idle_timer.take() {
         state.handle.remove(token);
     }
-    if let Some(token) = state.xwayland.token.take() {
-        state.handle.remove(token);
-    }
-    // Removing the source above dropped the `XWayland` handle, which
-    // released the display's lock file and sockets.
     // Every X11 window goes, shown or on a hidden desktop.
     let mut windows: Vec<Window> = Vec::new();
     for w in state.space.elements().chain(state.adapter.windows()) {
@@ -475,6 +510,13 @@ fn restart_later<Bd: Backend + 'static>(state: &mut State<Bd>) {
         restart(state);
         TimeoutAction::Drop
     });
+}
+
+/// Whether `id` is the window manager of the instance in use. What one that
+/// was stopped ([`XWaylandState::stopped`]) still reports is about windows and
+/// selections already forgotten, whose ids the next instance uses again.
+fn is_running<Bd: Backend + 'static>(state: &State<Bd>, id: XwmId) -> bool {
+    state.xwayland.xwm.as_ref().is_some_and(|xwm| xwm.id() == id)
 }
 
 /// Removes an X11 window — managed or not — from wherever it lives.
@@ -503,9 +545,13 @@ fn window_of<Bd: Backend + 'static>(state: &State<Bd>, surface: &X11Surface) -> 
 
 /// Whether a window should be left to place itself: menus, tooltips,
 /// notifications, drop-downs and override-redirect windows.
+///
+/// Not a modal one (`_NET_WM_STATE_MODAL`, a "Save changes?" box): bspwm's
+/// `src/rule.c` `_apply_window_state()` does not look at that state, and a
+/// window left alone never gets the keyboard. The window type or the
+/// `WM_TRANSIENT_FOR` of a dialog makes it float.
 fn is_unmanaged(window: &X11Surface) -> bool {
     window.is_override_redirect()
-        || window.is_popup()
         || matches!(
             window.window_type(),
             Some(WmWindowType::DropdownMenu | WmWindowType::Menu | WmWindowType::PopupMenu | WmWindowType::Tooltip | WmWindowType::Notification)
@@ -518,8 +564,7 @@ fn finish_map<Bd: Backend + 'static>(state: &mut State<Bd>, window: X11Surface, 
     let element = Window::new_x11_window(window.clone());
     apply_struts(state, extra.struts);
     if is_unmanaged(&window) {
-        let geometry = window.geometry();
-        state.space.map_element(element.clone(), geometry.loc, true);
+        state.space.map_element(element.clone(), visible_rect(&window).loc, true);
         state.xwayland.unmanaged.push(element);
     } else {
         let mut consequence = type_defaults(&window, &extra);
@@ -583,7 +628,7 @@ fn type_defaults(window: &X11Surface, extra: &X11Extra) -> bsp_core::rules::Rule
     }
     // Then `_NET_WM_STATE` (`_apply_window_state()`): a game that maps already
     // fullscreen, or asks to be above/below/sticky.
-    if window.is_fullscreen() {
+    if extra.fullscreen.unwrap_or_else(|| window.is_fullscreen()) {
         consequence.state = Some(ClientState::Fullscreen);
     }
     if extra.below {
@@ -607,6 +652,13 @@ pub(crate) fn fixed_size(min: Option<smithay::utils::Size<i32, Logical>>, max: O
     matches!((min, max), (Some(min), Some(max)) if min == max && min.w > 0 && min.h > 0)
 }
 
+/// Where an X11 window's visible part is: without the shadows it draws around
+/// itself (`_GTK_FRAME_EXTENTS`), which its X window includes. `Space` places
+/// windows by this part.
+pub(crate) fn visible_rect(x11: &X11Surface) -> Rectangle<i32, Logical> {
+    x11.last_configure() - x11.frame_extents()
+}
+
 /// Shows an X11 `window` where it asked to be, outside the tree (a rule said
 /// `manage=off`, or its type is dock/desktop/notification). `false` for a
 /// window that is not an X11 one.
@@ -614,8 +666,7 @@ pub(crate) fn map_unmanaged<Bd: Backend + 'static>(state: &mut State<Bd>, window
     let Some(x11) = window.x11_surface() else {
         return false;
     };
-    let geometry = x11.geometry();
-    state.space.map_element(window.clone(), geometry.loc, true);
+    state.space.map_element(window.clone(), visible_rect(x11).loc, true);
     state.xwayland.unmanaged.push(window.clone());
     state.backend_data.queue_redraw();
     true
@@ -720,11 +771,43 @@ pub(crate) fn publish_ewmh<Bd: Backend + 'static>(state: &mut State<Bd>) {
         published.0.set(Some(wanted));
         let xid = x11.window_id();
         if last.map(|l| l.0) != Some(wanted.0) {
+            if let Err(err) = tell_smithay(x11, wanted.0) {
+                tracing::debug!("cannot update an X11 window's state: {err}");
+            }
             submit(state, Job::SetNetState(xid, wanted.0));
         }
         if last.map(|l| l.1) != Some(wanted.1) {
             submit(state, Job::SetWmDesktop(xid, wanted.1));
         }
+    }
+}
+
+/// Puts Smithay's own copy of a window's `_NET_WM_STATE` in step with the tree.
+/// Smithay fills it with what the client asked for when it mapped the window and
+/// writes the whole of it at every focus change (`set_activated`), also when only
+/// a launcher or a locker took the keyboard and the tree, so what the X worker
+/// wrote, stayed as it was.
+///
+/// The worker's write follows on its own connection and names the same states, but
+/// for those Smithay cannot be told to forget (a taskbar hint of the client),
+/// which bspwm does not write. Not for `hidden`: `set_hidden` is also `WM_STATE`,
+/// which `crate::shell` sets, and a hidden window is never focused.
+fn tell_smithay(x11: &X11Surface, net: crate::xworker::NetState) -> Result<(), smithay::reexports::x11rb::errors::ConnectionError> {
+    x11.set_fullscreen(net.fullscreen)?;
+    x11.set_sticky(net.sticky)?;
+    x11.set_above(net.above)?;
+    x11.set_below(net.below)?;
+    x11.set_demands_attention(net.demands_attention)?;
+    // Never set by bspwm.
+    x11.set_modal(false)?;
+    x11.set_maximized(false)?;
+    x11.set_shaded(false)
+}
+
+/// Makes the next publish write the EWMH properties of `window` again.
+pub(crate) fn republish_state(window: &Window) {
+    if let Some(published) = window.user_data().get::<PublishedEwmh>() {
+        published.0.set(None);
     }
 }
 
@@ -854,14 +937,13 @@ impl<Bd: Backend + 'static> XWaylandShellHandler for State<Bd> {
         self.backend_data.queue_redraw();
     }
 }
-smithay::delegate_xwayland_shell!(@<Bd: Backend + 'static> State<Bd>);
 
 impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
-    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
+    fn xwm_state(&mut self, id: XwmId) -> &mut X11Wm {
         // See the module's hard-rule note.
-        match self.xwayland.xwm.as_mut() {
+        match self.xwayland.xwm.iter_mut().chain(&mut self.xwayland.stopped).find(|xwm| xwm.id() == id) {
             Some(xwm) => xwm,
-            None => unreachable!("XwmHandler::xwm_state called with no X11 window manager"),
+            None => unreachable!("XwmHandler::xwm_state called for an X11 window manager that is gone"),
         }
     }
 
@@ -869,7 +951,14 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
 
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
-    fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+    fn map_window_request(&mut self, xwm: XwmId, window: X11Surface) {
+        if !is_running(self, xwm) {
+            return;
+        }
+        // It asked to start minimised (`WM_HINTS`): bspwm has no such state and shows it.
+        if window.is_hidden() {
+            let _ = window.set_hidden(false);
+        }
         if let Err(err) = window.set_mapped(true) {
             tracing::warn!("cannot map an X11 window: {err}");
             return;
@@ -904,11 +993,14 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         });
     }
 
-    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+    fn mapped_override_redirect_window(&mut self, xwm: XwmId, window: X11Surface) {
+        if !is_running(self, xwm) {
+            return;
+        }
         // Shown at once; a strut it may carry is applied when the answer arrives.
         let id = window.window_id();
         let element = Window::new_x11_window(window.clone());
-        self.space.map_element(element.clone(), window.geometry().loc, true);
+        self.space.map_element(element.clone(), visible_rect(&window).loc, true);
         self.xwayland.unmanaged.push(element);
         self.backend_data.queue_redraw();
         self.xwayland.pending.insert(id, Pending::Struts);
@@ -917,7 +1009,10 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         }
     }
 
-    fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+    fn unmapped_window(&mut self, xwm: XwmId, window: X11Surface) {
+        if !is_running(self, xwm) {
+            return;
+        }
         self.xwayland.emulated.remove(&window.window_id());
         self.xwayland.timed_out.remove(&window.window_id());
         self.xwayland.pending.remove(&window.window_id());
@@ -929,7 +1024,10 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         schedule_idle_stop(self);
     }
 
-    fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
+    fn destroyed_window(&mut self, xwm: XwmId, window: X11Surface) {
+        if !is_running(self, xwm) {
+            return;
+        }
         self.xwayland.emulated.remove(&window.window_id());
         self.xwayland.timed_out.remove(&window.window_id());
         self.xwayland.pending.remove(&window.window_id());
@@ -957,7 +1055,7 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         let rect = match managed.and_then(|id| crate::input::locate_window(self, id)) {
             Some((mi, di, node)) => self.wm.monitors[mi].desktops[di].tree.node(node).client.as_ref().map(|c| {
                 let r = c.shown_rectangle();
-                Rectangle::<i32, Logical>::new((r.x, r.y).into(), (r.width.max(1), r.height.max(1)).into())
+                Rectangle::<i32, Logical>::new((r.x, r.y).into(), (r.width.max(1), r.height.max(1)).into()) + window.frame_extents()
             }),
             None => None,
         };
@@ -976,7 +1074,7 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
             _ => r,
         });
         let geometry = rect.unwrap_or_else(|| {
-            let current = window.geometry();
+            let current = window.last_configure();
             Rectangle::new(
                 (x.unwrap_or(current.loc.x), y.unwrap_or(current.loc.y)).into(),
                 (w.map_or(current.size.w, |w| w as i32), h.map_or(current.size.h, |h| h as i32)).into(),
@@ -991,7 +1089,7 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         // Unmanaged windows move themselves.
         if let Some(element) = window_of(self, &window) {
             if self.xwayland.unmanaged.contains(&element) {
-                self.space.map_element(element, geometry.loc, false);
+                self.space.map_element(element, (geometry - window.frame_extents()).loc, false);
                 self.backend_data.queue_redraw();
             }
         }
@@ -1012,6 +1110,17 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
             {
                 let trg = bsp_ipc::exec::Coordinates { monitor: mi, desktop: di, node: Some(node) };
                 crate::ipc::with_ops(self, |ctx, events| bsp_ipc::exec::set_urgent(ctx, trg, true, events));
+            }
+        }
+        // The shadows changed size: they stay outside the window's place.
+        if matches!(property, WmWindowProperty::FrameExtents) {
+            if let Some(element) = window_of(self, &window) {
+                if self.xwayland.unmanaged.contains(&element) {
+                    self.space.map_element(element, visible_rect(&window).loc, false);
+                    self.backend_data.queue_redraw();
+                } else {
+                    self.request_sync();
+                }
             }
         }
         // bspwm: `property_notify()` re-reads `WM_NORMAL_HINTS`.
@@ -1071,7 +1180,10 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
     }
 
     /// An X11 client set a selection: offer it to Wayland clients.
-    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+    fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        if !is_running(self, xwm) {
+            return;
+        }
         self.xwayland.selection_owned = true;
         let (dh, seat) = (self.display_handle.clone(), self.seat.clone());
         match selection {
@@ -1080,7 +1192,10 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         }
     }
 
-    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+    fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
+        if !is_running(self, xwm) {
+            return;
+        }
         self.xwayland.selection_owned = false;
         schedule_idle_stop(self);
         let (dh, seat) = (self.display_handle.clone(), self.seat.clone());
@@ -1090,11 +1205,15 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         }
     }
 
-    fn disconnected(&mut self, _xwm: XwmId) {
-        // Already stopped on purpose (`restart`): nothing to recover.
-        if self.xwayland.xwm.is_none() {
+    fn disconnected(&mut self, xwm: XwmId) {
+        // Stopped on purpose (`restart`): nothing to recover, and nothing asks
+        // for its window manager any more.
+        if !is_running(self, xwm) {
+            tracing::debug!("the stopped Xwayland's connection closed");
+            self.xwayland.stopped.retain(|stopped| stopped.id() != xwm);
             return;
         }
+        self.xwayland.xwm_disconnected = true;
         restart_later(self);
     }
 }
@@ -1162,9 +1281,8 @@ impl<Bd: Backend + 'static> State<Bd> {
 
     /// An asks-for-data request from a Wayland client for an X11 selection.
     pub fn selection_from_xwm(&mut self, target: SelectionTarget, mime_type: String, fd: OwnedFd) {
-        let handle = self.handle.clone();
         if let Some(xwm) = self.xwayland.xwm.as_mut() {
-            if let Err(err) = xwm.send_selection(target, mime_type, fd, handle) {
+            if let Err(err) = xwm.send_selection(target, mime_type, fd) {
                 tracing::debug!("cannot fetch an X11 selection: {err}");
             }
         }
