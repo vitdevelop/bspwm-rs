@@ -794,6 +794,7 @@ pub fn run_deferred_sync<Bd: Backend + 'static>(state: &mut State<Bd>) {
     if let Some(before) = state.warp_from.take() {
         crate::input::warp_pointer_for_focus(state, before);
     }
+    crate::ipc::report_keyboard_layout(state);
 }
 
 /// Puts the shown windows in the space in `bsp-core`'s stacking order

@@ -171,6 +171,7 @@ Chord parsing resolves keysym *names* via `xkbcommon::xkb::keysym_from_name` (sx
 | `route::V120_PER_NOTCH` | `f64` | 120.0, one wheel notch |
 | `config::load` | `fn(&str) -> Vec<LoadedHotkey>` | Loads every hotkey in a whole sxhkdrc file's contents; a chord with no `{}` over a command with one gets a `LoadedHotkey::cycle` on each expanded hotkey; a command starting with `;` is stored without it, with `LoadedHotkey::sync` set |
 | `config::resolve_path` | `fn(Option<&str>, Option<&str>) -> Option<PathBuf>` | Resolves the sxhkdrc path from `XDG_CONFIG_HOME`/`HOME` |
+| `config::resolve_machine_path` | `fn(Option<&str>, Option<&str>) -> Option<PathBuf>` | The optional second file, `bspwm-rs/sxhkdrc`, for one machine's own bindings |
 | `config::load_bindings` | `fn(&str) -> Bindings` | Loads key hotkeys (`Bindings::hotkeys`, the same as `config::load`) and gesture/switch bindings (`Bindings::triggers`, `LoadedTrigger`: modifiers, trigger, command, dispatch, cycle, sync) with the same expansion and cycling; an invalid `gesture:`/`switch:` chain is skipped |
 | `trigger::parse` | `fn(&str) -> Option<Result<(Vec<Modifier>, Trigger), InvalidTrigger>>` | Parses an expanded chain as modifiers plus one `gesture:`/`switch:` word; `None` if it names no such word (an ordinary key chain) |
 | `trigger::SWIPE_THRESHOLD` / `PINCH_IN_SCALE` / `PINCH_OUT_SCALE` | `f64` | 100.0 / 0.9 / 1.1, see "Gesture and switch bindings" |

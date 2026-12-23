@@ -1048,6 +1048,20 @@ pub enum InputAction {
     /// One xkb keymap field (`setxkbmap` replacement). Only `keyboard`
     /// takes it. An empty value means libxkbcommon's default.
     SetXkb(XkbField, String),
+    /// `--active-layout next|prev|INDEX`: which of the keymap's layouts is in
+    /// use. Only `keyboard` takes it.
+    SwitchLayout(LayoutSwitch),
+}
+
+/// The value of `bspc input keyboard --active-layout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutSwitch {
+    /// `next`: the following one, the first after the last.
+    Next,
+    /// `prev`: the one before, the last before the first.
+    Prev,
+    /// A number counted from 0, as `subscribe keyboard_layout` prints it.
+    Index(u32),
 }
 
 /// One libinput device option, with its value already checked.
@@ -1441,6 +1455,16 @@ pub fn parse_input(args: &[String]) -> Result<Command, ParseError> {
                     return Err(ParseError::invalid_argument("input", flag, &raw));
                 }
                 InputAction::SetXkb(field, raw)
+            }
+            "--active-layout" => {
+                let raw = take_str(args, &mut i, "input", flag)?;
+                InputAction::SwitchLayout(match raw.as_str() {
+                    "next" => LayoutSwitch::Next,
+                    "prev" => LayoutSwitch::Prev,
+                    number => LayoutSwitch::Index(
+                        number.parse().map_err(|_| ParseError::invalid_argument("input", flag, &raw))?,
+                    ),
+                })
             }
             _ => {
                 let option = parse_input_option(args, &mut i, flag)?;
@@ -2147,6 +2171,7 @@ fn parse_subscriber_mask(s: &str) -> Option<SubscriberMask> {
         "node_flag" => SubscriberMask::Event(NodeFlag),
         "node_layer" => SubscriberMask::Event(NodeLayer),
         "pointer_action" => SubscriberMask::Event(PointerAction),
+        "keyboard_layout" => SubscriberMask::Event(KeyboardLayout),
         _ => return None,
     })
 }
@@ -2720,6 +2745,19 @@ mod tests {
         assert_eq!(InputOption::Accel(-0.25).value_string(), "-0.25");
         assert_eq!(InputOptionKind::NaturalScroll.name(), "natural-scroll");
         assert_eq!(parse_scroll_button(&scroll_button_name(0x113)), Some(0x113));
+    }
+
+    #[test]
+    fn input_keyboard_active_layout() {
+        for (value, switch) in [("next", LayoutSwitch::Next), ("prev", LayoutSwitch::Prev), ("1", LayoutSwitch::Index(1))] {
+            assert_eq!(
+                parse(&args(&format!("input keyboard --active-layout {value}"))).unwrap(),
+                Command::Input { device: Some("keyboard".to_string()), actions: vec![InputAction::SwitchLayout(switch)] }
+            );
+        }
+        assert!(parse(&args("input keyboard --active-layout -1")).is_err());
+        assert!(parse(&args("input keyboard --active-layout us")).is_err());
+        assert!(parse(&args("input keyboard --active-layout")).is_err());
     }
 
     #[test]

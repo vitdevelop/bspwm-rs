@@ -533,6 +533,16 @@ impl Subscribers {
         id
     }
 
+    /// Delivers `event` to the subscriber `id` alone, whatever its mask, as the
+    /// first line of a state it asked for (the active keyboard layout). Drops
+    /// it like [`Subscribers::broadcast_event`]; nothing if it is gone already.
+    pub fn send_event(&mut self, id: u64, event: &crate::report::Event) {
+        let line = format!("{event}\n");
+        if self.by_id.get_mut(&id).is_some_and(|sub| !sub.deliver(&line)) {
+            self.by_id.remove(&id);
+        }
+    }
+
     /// Delivers `event` to every subscriber whose mask covers it,
     /// dropping any that fail or run out of `--count`.
     pub fn broadcast_event(&mut self, event: &crate::report::Event) {
@@ -669,6 +679,28 @@ mod tests {
         let b = fifo_path_in(Path::new("/tmp"), [255; 6]);
         assert_eq!(b, Path::new("/tmp/bspwm_fifo.hhhhhh"));
         assert_ne!(a.file_name(), fifo_path_in(Path::new("/x"), [9; 6]).file_name());
+    }
+
+    #[test]
+    fn a_keyboard_layout_subscriber_gets_the_current_one_and_then_the_changes() {
+        use crate::report::EventKind;
+        let layout = |index, name: &str| Event::KeyboardLayout { index, layout: name.into() };
+        let wanted = || vec![SubscriberMask::Event(EventKind::KeyboardLayout)];
+        let (conn, client) = connected_pair("kbd-layout");
+        let mut subs = Subscribers::new();
+        let id = subs.add(conn, wanted(), None, "Wreport\n");
+        subs.send_event(id, &layout(0, "us"));
+        subs.broadcast_event(&layout(1, "ru"));
+        subs.broadcast_event(&Event::MonitorRemove { id: 1 });
+        drop(subs);
+        assert_eq!(io::read_to_string(client).unwrap(), "keyboard_layout 0 us\nkeyboard_layout 1 ru\n");
+        // `-c 1`: the current layout is the one line.
+        let (conn, client) = connected_pair("kbd-layout-count");
+        let mut subs = Subscribers::new();
+        let id = subs.add(conn, wanted(), Some(1), "Wreport\n");
+        subs.send_event(id, &layout(0, "us(dvorak)"));
+        assert!(subs.is_empty());
+        assert_eq!(io::read_to_string(client).unwrap(), "keyboard_layout 0 us(dvorak)\n");
     }
 
     /// A reader that does not wait for a writer (a plain `open` would).

@@ -7,6 +7,9 @@ bspwm\-rs\-sxhkdrc \- hotkeys of bspwm\-rs
 .I $XDG_CONFIG_HOME/sxhkd/sxhkdrc
 .br
 .I \(ti/.config/sxhkd/sxhkdrc
+.PP
+.I $XDG_CONFIG_HOME/bspwm\-rs/sxhkdrc
+(optional, this machine's own hotkeys)
 .SH DESCRIPTION
 .BR bspwm\-rs (1)
 reads the same
@@ -20,8 +23,14 @@ under
 .BR bspwm\-rs :
 it is an X11 program and sees no keys typed into Wayland windows.
 .PP
-The file is read once at start.
-It is read again on
+A second file,
+.I bspwm\-rs/sxhkdrc
+in the same configuration directory, is read after it if it exists, and its bindings are added.
+It has the same format.
+Use it for hotkeys that only one machine has, when the first file is shared.
+.PP
+Both files are read once at start.
+They are read again on
 .B bspc wm \-r
 and on SIGUSR1.
 A reload replaces every binding and ends a chain in progress.
@@ -563,6 +572,9 @@ The hotkey file.
 Used when
 .B XDG_CONFIG_HOME
 is unset.
+.TP
+.I $XDG_CONFIG_HOME/bspwm\-rs/sxhkdrc
+The optional second file (\fI\(ti/.config/bspwm\-rs/sxhkdrc\fP when the variable is unset).
 .SH EXAMPLES
 .EX
 # terminal and launcher

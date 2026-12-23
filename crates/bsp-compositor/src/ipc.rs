@@ -189,7 +189,11 @@ fn on_readable<Bd: Backend + 'static>(state: &mut State<Bd>, slot: &mut ConnSlot
                 Ok(sink) => {
                     let path = format!("{}\n", sink.path().display());
                     let report = build_report_line(state);
-                    state.subscribers.add_fifo(sink, masks, count, &report);
+                    let layout = wants_layout(&masks);
+                    let id = state.subscribers.add_fifo(sink, masks, count, &report);
+                    if layout {
+                        send_keyboard_layout(state, id);
+                    }
                     reply_and_close(state, slot, Reply::Ok(path));
                     flush_ipc(state); // arms the retry timer while no reader has opened it
                 }
@@ -205,7 +209,11 @@ fn on_readable<Bd: Backend + 'static>(state: &mut State<Bd>, slot: &mut ConnSlot
                 return PostAction::Remove;
             };
             let report = build_report_line(state);
-            state.subscribers.add(connection, masks, count, &report);
+            let layout = wants_layout(&masks);
+            let id = state.subscribers.add(connection, masks, count, &report);
+            if layout {
+                send_keyboard_layout(state, id);
+            }
             PostAction::Remove
         }
         other => {
@@ -346,6 +354,48 @@ pub(crate) fn broadcast_events<Bd: Backend + 'static>(state: &mut State<Bd>, eve
     }
     let report = build_report(state);
     state.subscribers.broadcast_report(&report);
+}
+
+/// Whether `keyboard_layout` was asked for by name. Such a subscriber gets the
+/// current layout at once, as a `report` one gets a report line; `all` does not,
+/// so its first line stays bspwm's.
+fn wants_layout(masks: &[bsp_ipc::command::SubscriberMask]) -> bool {
+    use bsp_ipc::{command::SubscriberMask, report::EventKind};
+    masks.contains(&SubscriberMask::Event(EventKind::KeyboardLayout))
+}
+
+/// The active layout of the seat's own keyboard, not of a virtual one that is
+/// typing. `None` without a seat keyboard.
+fn active_layout<Bd: Backend + 'static>(state: &State<Bd>) -> Option<u32> {
+    crate::virtual_keyboard::seat_modifiers(state).map(|mods| mods.serialized.layout_effective)
+}
+
+fn layout_event<Bd: Backend + 'static>(state: &State<Bd>, index: u32) -> bsp_ipc::report::Event {
+    let default_layout = std::env::var("XKB_DEFAULT_LAYOUT").unwrap_or_default();
+    let layout = state.adapter.hw.input.xkb.layout_label(&default_layout, index);
+    bsp_ipc::report::Event::KeyboardLayout { index, layout }
+}
+
+fn send_keyboard_layout<Bd: Backend + 'static>(state: &mut State<Bd>, id: u64) {
+    if let Some(index) = active_layout(state) {
+        let event = layout_event(state, index);
+        state.subscribers.send_event(id, &event);
+    }
+}
+
+/// Tells `keyboard_layout` subscribers about a change since the last call.
+/// Called every event-loop turn, so whatever changed the layout (an XKB `grp:`
+/// option, `bspc input keyboard --layout`) is noticed.
+pub(crate) fn report_keyboard_layout<Bd: Backend + 'static>(state: &mut State<Bd>) {
+    let active = active_layout(state);
+    if active == state.reported_layout {
+        return;
+    }
+    state.reported_layout = active;
+    if let Some(index) = active {
+        let event = layout_event(state, index);
+        state.subscribers.broadcast_event(&event);
+    }
 }
 
 /// Runs one of `bsp_ipc::exec`'s bspwm-shaped operations (`focus_node`,
@@ -562,6 +612,11 @@ fn apply_input_changes<Bd: Backend + 'static>(state: &mut State<Bd>) -> Result<(
                     first_error.get_or_insert(msg);
                 }
             }
+            Pending::Layout(switch) => {
+                if let Err(msg) = switch_layout(state, switch) {
+                    first_error.get_or_insert(msg);
+                }
+            }
             Pending::Setting { target, option, previous, keys, skipped, fallbacks } => {
                 for why in &skipped {
                     tracing::warn!("{why}");
@@ -638,10 +693,46 @@ fn apply_keymap<Bd: Backend + 'static>(state: &mut State<Bd>) -> Result<(), Stri
     if layout_before != 0 && usize::try_from(layout_before).is_ok_and(|l| l < layouts) {
         keyboard.with_xkb_state(state, |mut ctx| ctx.set_layout(Layout(layout_before)));
     }
+    // The same number may name another layout now: report it again.
+    state.reported_layout = None;
     // `Hyper`/`Meta` in sxhkdrc were resolved against the old keymap:
     // resolve the bindings as loaded again (the file is not re-read).
     crate::hotkeys::keymap_changed(state);
     Ok(())
+}
+
+/// `bspc input keyboard --active-layout`: makes another layout of the seat's
+/// keymap the active one, as an XKB `grp:` key does; the focused client is told.
+/// `Err` (nothing changed) for a number the keymap does not have.
+fn switch_layout<Bd: Backend + 'static>(
+    state: &mut State<Bd>,
+    switch: bsp_ipc::command::LayoutSwitch,
+) -> Result<(), String> {
+    use bsp_ipc::command::LayoutSwitch;
+    use smithay::input::keyboard::Layout;
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return Err("input: there is no seat keyboard.\n".to_string());
+    };
+    // The seat's own keymap, not one a virtual keyboard brought.
+    crate::virtual_keyboard::restore_seat_keymap(state);
+    keyboard.with_xkb_state(state, |mut ctx| match switch {
+        LayoutSwitch::Next => {
+            ctx.cycle_next_layout();
+            Ok(())
+        }
+        LayoutSwitch::Prev => {
+            ctx.cycle_prev_layout();
+            Ok(())
+        }
+        LayoutSwitch::Index(index) => {
+            let known = ctx.xkb().lock().is_ok_and(|xkb| xkb.layouts().any(|l| l == Layout(index)));
+            if !known {
+                return Err(format!("input: the keymap has no layout number {index}.\n"));
+            }
+            ctx.set_layout(Layout(index));
+            Ok(())
+        }
+    })
 }
 
 /// Sets `option` on every device of `keys` through

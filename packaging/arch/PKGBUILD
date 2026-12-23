@@ -6,7 +6,7 @@
 #   cd packaging/arch && makepkg -si
 #
 pkgname=bspwm-rs-git
-pkgver=0.1.0.r25.gdb90e34
+pkgver=0.1.0.r28.ga65c079
 pkgrel=1
 pkgdesc='A Wayland compositor that behaves like bspwm (Rust, Smithay)'
 arch=(x86_64)
@@ -32,7 +32,7 @@ optdepends=(
   'xdg-desktop-portal-wlr: screen capture portal'
   'xdg-desktop-portal-gtk: file chooser portal'
 )
-provides=(bspwm-rs)
+provides=(bspwm-rs wayland-compositor)
 conflicts=(bspwm-rs)
 # !strip/!debug: keep the symbols and line tables a panic backtrace needs.
 options=(!lto !strip !debug)

@@ -760,6 +760,13 @@ without
 in the same command clears the variant.
 An unknown layout or variant keeps the old keymap and fails.
 Values cannot contain spaces.
+.TP
+.BR \-\-active\-layout " " next | prev | \fIINDEX\fP
+Switch to another of the current layouts.
+.I INDEX
+counts from 0, as in the
+.B keyboard_layout
+event; one that does not exist fails.
 .PP
 Pointer and touchpad options:
 .TP
@@ -1238,7 +1245,19 @@ Event lines carry no
 .B node_flag \fIMON DESK NODE FLAG\fP on|off
 .B node_layer \fIMON DESK NODE LAYER\fP
 .B pointer_action \fIMON DESK NODE ACTION\fP begin|end
+.B keyboard_layout \fIINDEX LAYOUT\fP
 .fi
+.PP
+.B keyboard_layout
+does not exist in bspwm.
+.I INDEX
+counts from 0 and
+.I LAYOUT
+is the XKB name, with a variant as in
+.BR us(dvorak) .
+Subscribing to it by name prints the current layout at once, so
+.B bspc subscribe \-c 1 keyboard_layout
+asks for it.
 .PP
 A subscriber more than 1 MiB behind is disconnected.
 .SH DIFFERENCES FROM BSPWM

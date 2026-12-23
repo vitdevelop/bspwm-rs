@@ -213,6 +213,28 @@ pub fn init_quit_signals<Bd: Backend + 'static>(state: &mut State<Bd>) {
     }
 }
 
+/// Makes `SIGUSR1` reload sxhkdrc, as bspwm's sxhkd does (`src/sxhkd.c`
+/// `hold()`/`reload_cmd()`, `docs/bsp-hotkeys.md`'s "Binding execution").
+///
+/// Call it, and [`init_quit_signals`], before `bspwmrc::run`: the script may
+/// send the signal, and the thread that waits for it inherits the signal mask
+/// of this one. With `SIGUSR1` unblocked in any thread, the kernel delivers it
+/// there and its default action ends the compositor.
+pub fn init_reload_signal<Bd: Backend + 'static>(state: &mut State<Bd>) {
+    use smithay::reexports::calloop::signals::{Signal, Signals};
+    match Signals::new(&[Signal::SIGUSR1]) {
+        Ok(signals) => {
+            if let Err(err) = state.handle.insert_source(signals, |_, _, state| {
+                tracing::info!("SIGUSR1: reloading sxhkdrc");
+                crate::hotkeys::reload(state);
+            }) {
+                tracing::warn!("failed to register the SIGUSR1 handler: {err}");
+            }
+        }
+        Err(err) => tracing::warn!("failed to set up SIGUSR1 handling: {err}"),
+    }
+}
+
 /// Per-client state Smithay asks every client to carry.
 #[derive(Default)]
 pub struct ClientState {
@@ -296,6 +318,10 @@ pub struct State<Bd: Backend + 'static> {
     pub adapter: WindowAdapter,
     /// Open `subscribe`d control-socket connections (`crate::ipc`).
     pub subscribers: bsp_ipc::server::Subscribers,
+    /// The layout number `bspc subscribe keyboard_layout` reported last;
+    /// `None` makes the next event-loop turn report it again
+    /// (`crate::ipc::report_keyboard_layout`).
+    pub reported_layout: Option<u32>,
 
     /// Every hotkey loaded from sxhkdrc (`crate::hotkeys::init`), in the
     /// same order `hotkey_matcher` was built from — a `Fire { index }`
@@ -467,6 +493,7 @@ impl<Bd: Backend + 'static> State<Bd> {
             registry: bsp_ipc::registry::NodeRegistry::new(),
             adapter: WindowAdapter::new(),
             subscribers: bsp_ipc::server::Subscribers::new(),
+            reported_layout: None,
             hotkeys,
             hotkey_matcher,
             triggers,

@@ -39,6 +39,17 @@ pub fn resolve_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option
     home.map(|h| PathBuf::from(h).join(".config/sxhkd/sxhkdrc"))
 }
 
+/// The optional second hotkey file, for bindings only this machine has:
+/// `bspwm-rs/sxhkdrc` in the directory [`resolve_path`] looks in. An extension:
+/// sxhkd takes more files as arguments, but there is no command line here.
+#[must_use]
+pub fn resolve_machine_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(config_home) = xdg_config_home {
+        return Some(PathBuf::from(config_home).join("bspwm-rs/sxhkdrc"));
+    }
+    home.map(|h| PathBuf::from(h).join(".config/bspwm-rs/sxhkdrc"))
+}
+
 /// One fully loaded hotkey: its chord chain, ready for
 /// [`crate::matcher::Matcher`], and where its command should run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +222,13 @@ mod tests {
     #[test]
     fn resolve_path_is_none_with_neither_variable() {
         assert_eq!(resolve_path(None, None), None);
+    }
+
+    #[test]
+    fn the_machine_file_is_next_to_the_session_settings() {
+        assert_eq!(resolve_machine_path(Some("/x"), Some("/home/u")), Some(PathBuf::from("/x/bspwm-rs/sxhkdrc")));
+        assert_eq!(resolve_machine_path(None, Some("/home/u")), Some(PathBuf::from("/home/u/.config/bspwm-rs/sxhkdrc")));
+        assert_eq!(resolve_machine_path(None, None), None);
     }
 
     #[test]

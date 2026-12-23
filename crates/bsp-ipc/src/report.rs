@@ -239,6 +239,8 @@ pub enum EventKind {
     NodeFlag,
     NodeLayer,
     PointerAction,
+    /// Not in bspwm: the active keyboard layout changed.
+    KeyboardLayout,
 }
 
 /// bspwm ids as printed over the wire: monitors/desktops use `bsp-core`'s
@@ -400,6 +402,12 @@ pub enum Event {
         action: &'static str,
         phase: PointerPhase,
     },
+    /// Not in bspwm. `index` counts from 0; `layout` is the XKB name, with a
+    /// variant as in `us(dvorak)`.
+    KeyboardLayout {
+        index: u32,
+        layout: String,
+    },
 }
 
 /// `node_presel`'s trailing `dir DIR|ratio RATIO|cancel`.
@@ -454,6 +462,7 @@ impl Event {
             Event::NodeFlag { .. } => EventKind::NodeFlag,
             Event::NodeLayer { .. } => EventKind::NodeLayer,
             Event::PointerAction { .. } => EventKind::PointerAction,
+            Event::KeyboardLayout { .. } => EventKind::KeyboardLayout,
         }
     }
 }
@@ -565,6 +574,7 @@ impl fmt::Display for Event {
                     PointerPhase::End => "end",
                 }
             ),
+            Event::KeyboardLayout { index, layout } => write!(f, "keyboard_layout {index} {layout}"),
         }
     }
 }

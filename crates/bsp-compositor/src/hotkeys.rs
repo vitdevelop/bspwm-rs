@@ -29,6 +29,9 @@ use crate::state::{Backend, State};
 /// hotkeys configured, same as sxhkd would with a missing config (it
 /// just never matches anything).
 ///
+/// Then does the same with the machine's own file, `bspwm-rs/sxhkdrc` in the
+/// same directory, and adds its bindings.
+///
 /// bspwm's sxhkd: `src/sxhkd.c` `main()`'s config-path resolution plus
 /// `load_config()`.
 #[must_use]
@@ -40,7 +43,20 @@ pub fn init() -> Bindings {
         tracing::warn!("no XDG_CONFIG_HOME/HOME: sxhkdrc disabled");
         return Bindings::default();
     };
-    let contents = match std::fs::read(&path) {
+    let mut bindings = read_bindings(&path);
+    let machine = bsp_hotkeys::config::resolve_machine_path(xdg_config_home.as_deref(), home.as_deref());
+    // Most setups have no such file; only one that is there is worth a log line.
+    if let Some(machine) = machine.filter(|p| p.exists()) {
+        let own = read_bindings(&machine);
+        bindings.hotkeys.extend(own.hotkeys);
+        bindings.triggers.extend(own.triggers);
+    }
+    bindings
+}
+
+/// The bindings of one file; none if it cannot be read.
+fn read_bindings(path: &std::path::Path) -> Bindings {
+    let contents = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!(path = %path.display(), "no sxhkdrc loaded: {err}");

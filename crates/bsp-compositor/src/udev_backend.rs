@@ -2235,23 +2235,11 @@ pub fn run() -> Result<(), crate::StartupFailed> {
         return fail_start(&mut state);
     }
     crate::state::export_activation_env();
+    // Before bspwmrc: see `init_reload_signal`.
+    crate::state::init_reload_signal(&mut state);
+    crate::state::init_quit_signals(&mut state);
     crate::bspwmrc::run();
 
-    match smithay::reexports::calloop::signals::Signals::new(&[
-        smithay::reexports::calloop::signals::Signal::SIGUSR1,
-    ]) {
-        Ok(signals) => {
-            if let Err(err) = handle.insert_source(signals, |_, _, state| {
-                tracing::info!("SIGUSR1: reloading sxhkdrc");
-                crate::hotkeys::reload(state);
-            }) {
-                tracing::warn!("failed to register the SIGUSR1 handler: {err}");
-            }
-        }
-        Err(err) => tracing::warn!("failed to set up SIGUSR1 handling: {err}"),
-    }
-
-    crate::state::init_quit_signals(&mut state);
     for event in initial_switches {
         process_input_event(&mut state, InputEvent::SwitchToggle { event });
     }

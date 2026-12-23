@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 
 use bsp_ipc::command::{
-    AccelProfile, ClickMethod, InputAction, InputOption, InputOptionKind, ScrollMethod, SendEvents, XkbField,
+    AccelProfile, ClickMethod, InputAction, InputOption, InputOptionKind, LayoutSwitch, ScrollMethod, SendEvents, XkbField,
 };
 
 /// Option values by option, one per kind.
@@ -207,6 +207,24 @@ impl XkbNames {
         }
     }
 
+    /// The XKB name of layout number `index` (from 0), with its variant as in
+    /// `us(dvorak)`. `env_default` as in [`Self::layout_to_build`]; `us`,
+    /// libxkbcommon's default, where nothing is named.
+    pub fn layout_label(&self, env_default: &str, index: u32) -> String {
+        let nth = |list: &str| {
+            let item = usize::try_from(index).ok().and_then(|i| list.split(',').nth(i));
+            item.unwrap_or_default().trim().to_string()
+        };
+        let layout = match nth(self.layout_to_build(env_default)) {
+            name if name.is_empty() => "us".to_string(),
+            name => name,
+        };
+        match nth(&self.variant) {
+            variant if variant.is_empty() => layout,
+            variant => format!("{layout}({variant})"),
+        }
+    }
+
     /// The value of `field`.
     pub fn get(&self, field: XkbField) -> &str {
         match field {
@@ -266,6 +284,8 @@ pub enum Pending {
         /// What to restore if the new names do not compile.
         previous: XkbNames,
     },
+    /// Make another layout of the keymap the active one.
+    Layout(LayoutSwitch),
     /// Set one stored libinput option on the devices it now applies to.
     /// If `keys` is not empty and every one of them refuses the value,
     /// the stored value goes back to `previous` (if it is still this
@@ -445,6 +465,15 @@ impl InputModel {
                     self.pending.push(Pending::Keymap { previous: self.xkb.clone() });
                 }
                 *self.xkb.get_mut(*field) = value.clone();
+                Ok(())
+            }
+            InputAction::SwitchLayout(switch) => {
+                if class != Some(DeviceClass::Keyboard) {
+                    return Err(format!(
+                        "input: the active layout is set on the seat keyboard: use 'keyboard', not '{device}'.\n"
+                    ));
+                }
+                self.pending.push(Pending::Layout(*switch));
                 Ok(())
             }
             InputAction::Set(option) => match class {
@@ -1137,6 +1166,27 @@ mod tests {
     fn a_variant_without_a_layout_in_the_environment_is_left_out() {
         let names = XkbNames::from_lookup(|k| (k == "XKB_DEFAULT_VARIANT").then(|| "dvorak".into()));
         assert_eq!(names, XkbNames::default());
+    }
+
+    #[test]
+    fn the_active_layout_is_switched_on_the_keyboard_class_only() {
+        let mut m = model();
+        let next = InputAction::SwitchLayout(LayoutSwitch::Next);
+        assert!(m.set_all("touchpad", std::slice::from_ref(&next)).is_err());
+        assert!(m.pending.is_empty());
+        m.set_all("keyboard", &[InputAction::SetXkb(XkbField::Layout, "us,de".into()), next]).unwrap();
+        // After the new keymap, so it switches within that one.
+        assert!(matches!(m.pending[..], [Pending::Keymap { .. }, Pending::Layout(LayoutSwitch::Next)]));
+    }
+
+    #[test]
+    fn a_layout_is_labelled_with_its_name_and_variant() {
+        let names = XkbNames { layout: "us,ru".into(), variant: ",phonetic".into(), ..Default::default() };
+        assert_eq!(names.layout_label("", 0), "us");
+        assert_eq!(names.layout_label("", 1), "ru(phonetic)");
+        assert_eq!(XkbNames::default().layout_label("", 0), "us");
+        let dvorak = XkbNames { variant: "dvorak".into(), ..Default::default() };
+        assert_eq!(dvorak.layout_label("de", 0), "de(dvorak)");
     }
 
     #[test]
