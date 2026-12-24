@@ -1,6 +1,6 @@
 .\" bspwm-rs-sxhkdrc(5): the hotkey file of bspwm-rs.
 .\" Hand-written man(7).
-.TH BSPWM\-RS\-SXHKDRC 5 2026-12-20 "bspwm-rs 0.1.0" "bspwm-rs Manual"
+.TH BSPWM\-RS\-SXHKDRC 5 2026-12-24 "bspwm-rs 0.1.0" "bspwm-rs Manual"
 .SH NAME
 bspwm\-rs\-sxhkdrc \- hotkeys of bspwm\-rs
 .SH SYNOPSIS
@@ -11,6 +11,12 @@ bspwm\-rs\-sxhkdrc \- hotkeys of bspwm\-rs
 .I $XDG_CONFIG_HOME/bspwm\-rs/sxhkdrc
 (optional, this machine's own hotkeys)
 .SH DESCRIPTION
+This file says which keys do what: a line with the keys and, indented below it, the command they run.
+After changing it, press
+.B super + Escape
+(with the starter file) or run
+.BR "bspc wm \-r" .
+.PP
 .BR bspwm\-rs (1)
 reads the same
 .I sxhkdrc
@@ -28,6 +34,7 @@ A second file,
 in the same configuration directory, is read after it if it exists, and its bindings are added.
 It has the same format.
 Use it for hotkeys that only one machine has, when the first file is shared.
+It cannot replace a hotkey: if both files bind the same keys, the first file's command runs.
 .PP
 Both files are read once at start.
 They are read again on
@@ -35,8 +42,11 @@ They are read again on
 and on SIGUSR1.
 A reload replaces every binding and ends a chain in progress.
 .PP
-Hotkeys do not work while the screen is locked, while the focused window inhibits shortcuts (a virtual machine viewer, for example) or while an X11 program grabs the keyboard.
+Hotkeys, volume and brightness keys included, do not work while the screen is locked, while the focused window inhibits shortcuts (a virtual machine viewer, for example) or while an X11 program grabs the keyboard.
 Pointer button and wheel bindings do not work then either, nor while the pointer is grabbed (a window being dragged, an open menu).
+Keys typed by a program, such as
+.BR wtype (1)
+or an on-screen keyboard, never trigger a hotkey.
 .SH FILE FORMAT
 A binding is a chain line followed by a command line:
 .PP
@@ -56,6 +66,9 @@ is a comment.
 A
 .B #
 anywhere else is not a comment.
+In particular, an indented line that starts with
+.B #
+is a command line, and between a chain and its command it takes the command's place.
 .IP \(bu 2
 Blank lines are ignored.
 Leading and trailing white space is removed.
@@ -91,9 +104,12 @@ A
 .B :
 after a chord instead of
 .B ;
-locks the chain: once that chord is pressed, the chords after it can be pressed again and again until
+locks the chain: once that chord is pressed, the one chord after it can be pressed again and again until
 .B Escape
 is pressed.
+A longer chain after the
+.B :
+does not work.
 Meanwhile every other key, other hotkeys included, is swallowed.
 .PP
 .EX
@@ -106,7 +122,9 @@ with no modifier ends a chain in progress; that
 .B Escape
 is not passed on.
 In a chain that is not locked, a key that does not continue the chain ends it and is then tried as the start of a new chain; if nothing matches it, the window gets it.
-A modifier pressed alone does not end a chain, and neither does a pointer button that no binding names.
+A modifier pressed alone does not end a chain, unless some binding names that key (such as
+.BR @Super_L ),
+and neither does a pointer button that no binding names.
 There is no chain timeout.
 .SH CHORDS
 A chord is modifiers and one key name, separated by
@@ -124,6 +142,9 @@ XF86AudioRaiseVolume
 Fire when the key is released, not when it is pressed.
 The press is not passed on to the window either (see
 .BR "What windows see" ).
+The modifiers must still be held at that moment: with
+.BR "super + @space" ,
+let go of the space bar first.
 .TP
 .BI \(ti KEY
 Replay: the binding runs and the window gets the key too, press and release.
@@ -222,8 +243,19 @@ and
 not
 .BR "super + exclam" .
 .PP
-A binding with an unknown name is skipped.
+Punctuation is written by name:
+.BR comma ,
+.BR period ,
+.BR slash ,
+.BR minus .
+Keys of the number pad go by their name without Num Lock:
+.BR KP_End ,
+not
+.BR KP_1 .
+.PP
+A binding with an unknown name is skipped, without a message.
 The other bindings still load.
+If a hotkey does nothing, check the spelling of its key first; the log only says how many bindings were loaded.
 .SS Pointer buttons
 .BI button N
 is a pointer button, numbered as on X11:
@@ -261,7 +293,7 @@ for the same modifiers and button, an sxhkdrc binding wins.
 Clicks no binding takes work as before.
 .SS Several keyboard layouts
 With several layouts (for example
-.BR XKB_DEFAULT_LAYOUT=us,ru ),
+.BR XKB_DEFAULT_LAYOUT=us,gr ),
 a key can match by its unshifted symbol in the active layout, in the first layout, or in another configured layout where it types an ASCII character.
 If the active layout's symbol is ASCII or not a character at all
 .RB ( Return ,
@@ -271,9 +303,9 @@ Otherwise the first layout's symbol is tried first, then the active layout's, th
 The first symbol that matches a binding, given the chain in progress, is used; if none does, the first one is.
 .PP
 So with the layouts
-.BR us,ru ,
+.BR us,gr ,
 .B super + w
-also fires while the Cyrillic layout is active, and with
+also fires while the Greek layout is active, and with
 .BR fr,us ,
 .B super + 2
 fires while the French layout is active, where that key types
@@ -284,7 +316,7 @@ A binding that runs on a key press runs again while the key is held, after the k
 .RB ( "bspc input keyboard \-r" ;
 see
 .BR bspc\-rs (1)).
-A command with a sequence runs its next item each time.
+With command cycling (see below), each repeat runs the next item.
 It stops when the key is released, another key is pressed or a modifier changes.
 .IP \(bu 2
 In
@@ -324,6 +356,12 @@ and
 and, inside braces,
 .B \e,
 are literal characters.
+Braces are expanded inside quotes too, so a command that needs them itself is written with
+.B \e{
+and
+.BR \e} ,
+as in
+.BR "awk \(aq\e{print $1\e}\(aq" .
 .IP \(bu 2
 Sequences in the chain and in the command expand in the same order.
 The
@@ -337,15 +375,17 @@ One binding expands into at most 1024 hotkeys; the rest are dropped.
 .PP
 .EX
 super + {_,shift + }{1\-9,0}
-    bspc {desktop \-f,node \-d} \(aq\(ha{1\-9,10}\(aq
+    bspc {desktop \-f,node \-d} \(aqfocused:\(ha{1\-9,10}\(aq
 .EE
 .SS Command cycling
 If the chain has no braces but the command has, each press runs the next item, and then the first again:
 .PP
 .EX
-super + m
-    bspc desktop \-l {monocle,tiled}
+super + g
+    bspc config window_gap {0,12,24}
 .EE
+.PP
+The hotkey counts its own presses and does not look at the present state.
 .SH COMMANDS
 A command runs with
 .B sh \-c
@@ -493,13 +533,16 @@ A gesture that begins while the screen is locked, the pointer is grabbed or the 
 .IP \(bu 2
 Each touchpad is tracked separately.
 .IP \(bu 2
-Switch bindings do not run while the screen is locked.
+Switch bindings do not run while the screen is locked, and not afterwards either: if the lid is opened on the lock screen, a panel that
+.B switch:lid:on
+turned off stays off.
 They do run while shortcuts are inhibited.
 .SS Caveats
 .IP \(bu 2
 A switch binding also runs when a device appears with its switch already on: at start with the lid closed, and again after switching back from another VT.
-Use commands that are safe to run at any time, such as turning an output off with
-.BR wlopm .
+Use commands that are safe to run at any time, such as
+.BR "bspc output eDP\-1 \-\-off" ,
+which does nothing when it is the only screen that is on.
 A screen locker on
 .B switch:lid:on
 would lock every start with the lid closed.
@@ -521,9 +564,13 @@ There is no separate program and no command-line options: no
 The file path is fixed and the abort key is always
 .BR Escape .
 .IP \(bu 2
-No chain timeout: a chain ends only on
+No chain timeout: a chain ends on
 .BR Escape ,
-on a reload, or, unless it is locked, on a key that does not continue it.
+on a reload, or, unless it is locked, when it is complete or on a key, or a button or wheel step that some binding names, that does not continue it.
+.IP \(bu 2
+Commands always run with
+.BR sh .
+SXHKD_SHELL and SHELL are not used.
 .IP \(bu 2
 While a synchronous command runs,
 .B sxhkd
@@ -580,16 +627,16 @@ The optional second file (\fI\(ti/.config/bspwm\-rs/sxhkdrc\fP when the variable
 # terminal and launcher
 super + Return
     alacritty
-super + space
+super + @space
     rofi \-show drun
 
-# reload hotkeys
+# read the settings and hotkeys again
 super + Escape
-    pkill \-USR1 \-x bspwm\-rs
+    bspc wm \-r
 
-# quit or reload bspwm\-rs
-super + alt + {q,r}
-    bspc {quit,wm \-r}
+# leave
+super + alt + q
+    bspc quit
 
 # close or kill
 super + {_,shift + }w
@@ -597,7 +644,7 @@ super + {_,shift + }w
 
 # state
 super + {t,shift + t,s,f}
-    bspc node \-t {tiled,pseudo_tiled,floating,fullscreen}
+    bspc node \-t {tiled,pseudo_tiled,floating,\(tifullscreen}
 
 # focus or swap in a direction
 super + {_,shift + }{h,j,k,l}
@@ -605,15 +652,19 @@ super + {_,shift + }{h,j,k,l}
 
 # desktops
 super + {_,shift + }{1\-9,0}
-    bspc {desktop \-f,node \-d} \(aq\(ha{1\-9,10}\(aq
+    bspc {desktop \-f,node \-d} \(aqfocused:\(ha{1\-9,10}\(aq
 
-# monocle toggle (command cycling)
+# the other monitor: go there, or send the window
+super + {_,shift + }o
+    bspc {monitor \-f,node \-m} next
+
+# one window at a time, on and off
 super + m
-    bspc desktop \-l {monocle,tiled}
+    bspc desktop \-l next
 
 # media keys
 XF86Audio{Raise,Lower}Volume
-    wpctl set\-volume @DEFAULT_SINK@ 5%{+,\-}
+    wpctl set\-volume @DEFAULT_AUDIO_SINK@ 5%{+,\-}
 
 # 3-finger swipe: next or previous desktop on this monitor
 gesture:swipe:3:{left,right}
@@ -623,9 +674,9 @@ gesture:swipe:3:{left,right}
 gesture:pinch:4:in
     bspc node \-t \(tifullscreen
 
-# lid: internal panel off and on
+# lid closed: work on the external screen only
 switch:lid:{on,off}
-    wlopm \-\-{off,on} eDP\-1
+    bspc output eDP\-1 \-\-{off,on}
 .EE
 .PP
 Touchpad settings go in

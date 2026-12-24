@@ -1,0 +1,18 @@
+# Maintainer: vitdevelop
+# Wraps the files packaging/install.sh put into $STAGE; see
+# packaging/release/build.sh, which sets pkgver and calls this.
+pkgname=bspwm-rs
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="Wayland compositor that behaves like bspwm"
+url="https://github.com/vitdevelop/bspwm-rs"
+arch="x86_64"
+license="GPL-3.0-or-later"
+# The linked libraries are found by abuild; EGL and GLES are opened at run time.
+depends="mesa-dri-gallium mesa-egl mesa-gles"
+options="!check !strip"
+
+package() {
+	mkdir -p "$pkgdir"
+	cp -a "$STAGE"/. "$pkgdir"/
+}

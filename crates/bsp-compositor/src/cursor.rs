@@ -74,17 +74,27 @@ fn load_entry(theme: &xcursor::CursorTheme, names: &[&str], size: u32) -> Option
 
 impl CursorImages {
     /// Opens the xcursor theme named by `XCURSOR_THEME` (else `default`)
-    /// at `XCURSOR_SIZE` (else 24) and decodes its default arrow. Falls
-    /// back to a small solid square if no theme provides one, so the
-    /// pointer is always visible.
+    /// at `XCURSOR_SIZE` (else 24) and decodes its default arrow. Without
+    /// that theme it takes Adwaita: some systems (Alpine) install it but name
+    /// no default. Falls back to a small solid square if there is neither, so
+    /// the pointer is always visible.
     pub fn load() -> Self {
-        let theme_name = std::env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".into());
+        let mut theme_name = std::env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".into());
         let size = std::env::var("XCURSOR_SIZE")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_SIZE);
-        let theme = xcursor::CursorTheme::load(&theme_name);
-        let fallback = match load_entry(&theme, &["default", "left_ptr", "arrow"], size) {
+        const ARROW: [&str; 3] = ["default", "left_ptr", "arrow"];
+        let mut theme = xcursor::CursorTheme::load(&theme_name);
+        let mut arrow = load_entry(&theme, &ARROW, size);
+        if arrow.is_none() {
+            let adwaita = xcursor::CursorTheme::load("Adwaita");
+            arrow = load_entry(&adwaita, &ARROW, size);
+            if arrow.is_some() {
+                (theme, theme_name) = (adwaita, "Adwaita".into());
+            }
+        }
+        let fallback = match arrow {
             Some(entry) => {
                 tracing::info!(theme = theme_name, size, "loaded the default cursor");
                 entry

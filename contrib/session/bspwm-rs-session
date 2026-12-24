@@ -5,38 +5,60 @@
 
 BIN_DIR="${BSPWM_RS_BIN:-@REPO@/target/release}"
 
-[ -x "$BIN_DIR/bspwm-rs" ] || { echo "no $BIN_DIR/bspwm-rs; build with: cargo build --release -p bsp-compositor --no-default-features --features real" >&2; exit 1; }
+[ -x "$BIN_DIR/bspwm-rs" ] || { echo "no $BIN_DIR/bspwm-rs; build with: cargo build --release -p bsp-compositor -p bspc-rs --no-default-features --features real" >&2; exit 1; }
 [ -z "$WAYLAND_DISPLAY$DISPLAY" ] || { echo "already inside a graphical session; run this from a text console" >&2; exit 1; }
 
-# First run: seed ~/.config with the default bspwmrc and waybar config
-# (never overwrites anything).
+# The private folder for sockets. systemd and elogind make it at login; without
+# them (Alpine) it is made here. Never one that somebody else put there.
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+	XDG_RUNTIME_DIR="/tmp/bspwm-rs-$(id -u)"
+	mkdir -m 700 "$XDG_RUNTIME_DIR" 2>/dev/null
+	# shellcheck disable=SC3067 # -O works in dash, bash and busybox
+	if [ -L "$XDG_RUNTIME_DIR" ] || [ ! -O "$XDG_RUNTIME_DIR" ] || ! chmod 700 "$XDG_RUNTIME_DIR"; then
+		echo "$XDG_RUNTIME_DIR is not a folder of yours" >&2
+		exit 1
+	fi
+	export XDG_RUNTIME_DIR
+fi
+
+# `bspc` for bspwmrc, sxhkdrc and stock bspwm scripts.
+SHIM="$XDG_RUNTIME_DIR/bspwm-rs-bin"
+mkdir -p "$SHIM" && ln -sf "$BIN_DIR/bspc-rs" "$SHIM/bspc"
+export PATH="$SHIM:$BIN_DIR:$HOME/.local/bin:$PATH"
+
+# First run: seed ~/.config with the default bspwmrc and sxhkdrc (never overwrites
+# anything). Only when there is no bspwmrc: a login screen runs this with its own
+# bspwmrc and no sxhkdrc, and must not get hotkeys that open a terminal.
 if [ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/bspwm/bspwmrc" ] && command -v bspwm-rs-setup >/dev/null 2>&1; then
 	bspwm-rs-setup >/dev/null 2>&1
 fi
 
-# `bspc` for bspwmrc, sxhkdrc and stock bspwm scripts.
-SHIM="${XDG_RUNTIME_DIR:-/tmp}/bspwm-rs-bin"
-mkdir -p "$SHIM" && ln -sf "$BIN_DIR/bspc-rs" "$SHIM/bspc"
-export PATH="$SHIM:$BIN_DIR:$HOME/.local/bin:$PATH"
-
-# Keyboard: the compositor reads the standard XKB_DEFAULT_* variables.
-# Set them before starting (or in ~/.config/bspwm-rs/session.env) to change them.
+# Keyboard: the compositor reads the standard XKB_DEFAULT_* variables; without
+# them it is a plain US one. Set them in ~/.config/bspwm-rs/session.env, such as
+# XKB_DEFAULT_LAYOUT=us,de and XKB_DEFAULT_OPTIONS=grp:alt_shift_toggle.
 [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/bspwm-rs/session.env" ] && . "${XDG_CONFIG_HOME:-$HOME/.config}/bspwm-rs/session.env"
-export XKB_DEFAULT_LAYOUT="${XKB_DEFAULT_LAYOUT-us,ru}"
-export XKB_DEFAULT_OPTIONS="${XKB_DEFAULT_OPTIONS-grp:ralt_rshift_toggle,caps:escape,altwin:swap_alt_win}"
+export XKB_DEFAULT_RULES XKB_DEFAULT_MODEL XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XKB_DEFAULT_OPTIONS
 
 export MOZ_ENABLE_WAYLAND=1 _JAVA_AWT_WM_NONREPARENTING=1
 export XDG_CURRENT_DESKTOP=bspwm-rs XDG_SESSION_TYPE=wayland
 
-# From a console, log to a file; under greetd stdout is already the journal
-# (`journalctl -t bspwm-rs`).
-if [ -t 1 ]; then
-	LOG="${XDG_STATE_HOME:-$HOME/.local/state}/bspwm-rs.log"
-	# A second session (another VT) must not truncate the first one's log.
-	if pgrep -x bspwm-rs >/dev/null 2>&1; then
-		LOG="${LOG%.log}-vt${XDG_VTNR:-$$}.log"
-	fi
-	mkdir -p "$(dirname "$LOG")"
-	exec >"$LOG" 2>&1
+# Notifications, portals and many programs need a D-Bus session. Usually the
+# login has started one; if not, this one lasts as long as bspwm-rs.
+set -- "$BIN_DIR/bspwm-rs"
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ ! -S "$XDG_RUNTIME_DIR/bus" ] && command -v dbus-run-session >/dev/null 2>&1; then
+	set -- dbus-run-session -- "$@"
 fi
-RUST_BACKTRACE="${RUST_BACKTRACE:-1}" BSPWM_LOG="${BSPWM_LOG:-info}" exec "$BIN_DIR/bspwm-rs"
+
+# From a login screen the log goes to the journal (`journalctl -t bspwm-rs`);
+# from a console, or on a system without systemd, to a file.
+export RUST_BACKTRACE="${RUST_BACKTRACE:-1}" BSPWM_LOG="${BSPWM_LOG:-info}"
+if [ ! -t 1 ] && [ -d /run/systemd/system ] && command -v systemd-cat >/dev/null 2>&1; then
+	exec systemd-cat -t bspwm-rs "$@"
+fi
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/bspwm-rs.log"
+# A second session (another VT) must not truncate the first one's log.
+if pgrep -x bspwm-rs >/dev/null 2>&1; then
+	LOG="${LOG%.log}-vt${XDG_VTNR:-$$}.log"
+fi
+mkdir -p "$(dirname "$LOG")"
+exec "$@" >"$LOG" 2>&1

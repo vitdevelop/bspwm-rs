@@ -84,7 +84,7 @@ impl<Bd: Backend + 'static> WlrLayerShellHandler for State<Bd> {
                     .and_then(|t| t.wl_surface().map(|s| s.into_owned()))
                     .is_some_and(|s| &s == layer.wl_surface());
                 if held {
-                    keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+                    crate::input::clear_keyboard_focus(self);
                     crate::input::sync_keyboard_focus(self);
                 }
             }

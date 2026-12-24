@@ -33,10 +33,10 @@ super + gesture:pinch:4:{in,out}
 gesture:hold:3
     rofi -show drun
 
-# lid closed / opened: the internal panel off / on (safe to run at any time;
-# wlopm is a wlr-output-power-management client)
+# lid closed / opened: the internal panel off / on, its windows on the other
+# screen (safe to run at any time: refused when it is the only screen)
 switch:lid:{on,off}
-    wlopm --{off,on} eDP-1
+    bspc output eDP-1 --{off,on}
 
 # tablet mode on / off
 switch:tablet:{on,off}
@@ -55,7 +55,7 @@ switch:tablet:{on,off}
 - Ordinary sxhkd files load exactly as before: sxhkd splits a chain at `:`, so `gesture:swipe:3:left` was four chords starting with the non-keysym `gesture` and was dropped. Only a chain naming a `gesture:`/`switch:` word is read as one.
 - Who gets the gesture: if any binding names its type and finger count (with the modifiers held at its begin), the whole gesture, begin to end, goes to the compositor and none of it to clients, even when its direction is unbound. Every other gesture reaches clients through `zwp_pointer_gestures_v1` as before. A gesture begun while the session is locked, the pointer is grabbed or the focused client inhibits shortcuts goes to clients (or the lock screen, or the grab); a binding that would complete after the session locks is not run.
 - Switch bindings do not run while the session is locked: sway runs a `bindswitch` under a lock only when it is declared `--locked`, and this grammar has no such flag. A shortcuts inhibitor does not block them. Nothing else happens on a switch: logind already suspends on a closed lid.
-- A switch binding also runs when libinput reports a switch that is already on as its device is added (`libinput_switch_state` in `libinput.h`: a `SWITCH_TOGGLE` with state on is sent for a device added while its switch is on). So `switch:lid:on` and `switch:tablet:on` run at compositor start when the lid is already closed or the machine is already in tablet mode, and probably again when the session resumes after a VT switch (the devices are added again). sway does the same, and it is what lets `switch:lid:on` turn the laptop panel off when starting docked. Write such a command so it is safe to run at any time: turn an output off or on, not a screen locker, which would lock the session at every start with the lid shut. (`bspc output` has no off/on; `wlopm` or another `wlr-output-power-management` client does it.) A binding skipped because the session is locked is not repeated.
+- A switch binding also runs when libinput reports a switch that is already on as its device is added (`libinput_switch_state` in `libinput.h`: a `SWITCH_TOGGLE` with state on is sent for a device added while its switch is on). So `switch:lid:on` and `switch:tablet:on` run at compositor start when the lid is already closed or the machine is already in tablet mode, and probably again when the session resumes after a VT switch (the devices are added again). sway does the same, and it is what lets `switch:lid:on` turn the laptop panel off when starting docked. Write such a command so it is safe to run at any time: turn an output off or on, not a screen locker, which would lock the session at every start with the lid shut. (`bspc output NAME --off` moves its windows to another screen and is refused for the only one that is on; `wlopm` only darkens it.) A binding skipped because the session is locked is not repeated.
 - Binding `gesture:hold:1` or `gesture:hold:2` swallows the holds libinput uses to stop kinetic scrolling (a finger resting on the touchpad stops a coasting scroll), so clients no longer see them and a fling keeps coasting. Use 3 or more fingers for hold bindings.
 - Each touchpad keeps its own gesture: the swallow-or-forward decision and the recogniser are per device, so two touchpads (or a touchpad and a second one on a dock) cannot mix their gestures.
 - Only the DRM backend (`--features real`) sees gestures and switches; the nested backend has none.

@@ -849,6 +849,9 @@ pub enum OutputAction {
     /// `--vrr on|off`: variable refresh rate (adaptive sync). Only a DRM
     /// output whose connector reports `vrr_capable` can turn it on.
     SetVrr(bool),
+    /// `--on`, `--off`: turns a real output on or off. Off, it is no monitor:
+    /// its windows go to another one, and its desktops wait for `--on`.
+    SetEnabled(bool),
     /// `-c`, `--create-headless [WIDTHxHEIGHT@HZ]`: add a virtual output with
     /// no display behind it (default `1920x1080@60`), named `HEADLESS-N`. Takes
     /// no output name. Something to capture or stream (`wayvnc`, a screen
@@ -1003,6 +1006,8 @@ pub fn parse_output(args: &[String]) -> Result<Command, ParseError> {
                 let on = parse_bool(&raw).ok_or_else(|| ParseError::invalid_argument("output", flag, &raw))?;
                 OutputAction::SetVrr(on)
             }
+            "--on" => OutputAction::SetEnabled(true),
+            "--off" => OutputAction::SetEnabled(false),
             "-c" | "--create-headless" => {
                 // The mode is optional: it is there if the next word is not a flag.
                 let mode = match args.get(i) {
@@ -2566,6 +2571,20 @@ mod tests {
         assert!(parse(&args("output DP-1 --vrr maybe")).is_err());
         assert!(parse(&args("output DP-1 --vrr")).is_err());
         assert!(parse(&args("output --vrr on")).is_err());
+    }
+
+    #[test]
+    fn output_on_and_off_take_no_argument_and_need_a_name() {
+        let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(
+            parse_output(&words("eDP-1 --off")).unwrap(),
+            Command::Output { name: Some("eDP-1".to_string()), actions: vec![OutputAction::SetEnabled(false)] }
+        );
+        assert_eq!(
+            parse_output(&words("eDP-1 --on -s 2")).unwrap(),
+            Command::Output { name: Some("eDP-1".to_string()), actions: vec![OutputAction::SetEnabled(true), OutputAction::SetScale(2.0)] }
+        );
+        assert!(parse_output(&words("--off")).is_err());
     }
 
     #[test]

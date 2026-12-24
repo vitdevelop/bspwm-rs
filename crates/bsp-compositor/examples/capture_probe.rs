@@ -140,7 +140,7 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, (
             }
             Event::DmabufDevice { .. } => app.ext_dmabuf_device = true,
             Event::DmabufFormat { format, modifiers } => {
-                let mods = modifiers.chunks_exact(8).map(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect();
+                let mods = modifiers.as_chunks::<8>().0.iter().map(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect();
                 app.ext_dmabuf_formats.push((format, mods));
             }
             Event::Done => app.ext_session_done = true,
@@ -253,7 +253,7 @@ fn compare(label: &str, shm: &[u8], dmabuf: &[u8]) {
         return;
     }
     let differing = shm.iter().zip(dmabuf).filter(|(a, b)| a != b).count();
-    let non_background = dmabuf.chunks_exact(4).filter(|p| p[..3] != [0x14, 0x14, 0x14] && p[..3] != [0, 0, 0]).count();
+    let non_background = dmabuf.as_chunks::<4>().0.iter().filter(|p| p[..3] != [0x14, 0x14, 0x14] && p[..3] != [0, 0, 0]).count();
     if differing == 0 {
         println!("{label}: match ({} bytes, {non_background} non-background pixels)", shm.len());
     } else {
@@ -411,7 +411,7 @@ fn main() {
                 match dmabuf_pixels {
                     Some(pixels) => compare("ext dmabuf vs shm", &shm_pixels, &pixels),
                     None => {
-                        let non_background = shm_pixels.chunks_exact(4).filter(|p| p[..3] != [0x14, 0x14, 0x14] && p[..3] != [0, 0, 0]).count();
+                        let non_background = shm_pixels.as_chunks::<4>().0.iter().filter(|p| p[..3] != [0x14, 0x14, 0x14] && p[..3] != [0, 0, 0]).count();
                         println!("toplevel shm capture: {} pixels, {non_background} not background", shm_pixels.len() / 4);
                     }
                 }
@@ -467,7 +467,7 @@ fn main() {
                         out
                     });
                     let pixels = pixels.unwrap_or_default();
-                    let non_background = pixels.chunks_exact(4).filter(|p| p[..3] != [0x14, 0x14, 0x14] && p[..3] != [0, 0, 0]).count();
+                    let non_background = pixels.as_chunks::<4>().0.iter().filter(|p| p[..3] != [0x14, 0x14, 0x14] && p[..3] != [0, 0, 0]).count();
                     println!("export object: size {size} offset {offset} stride {stride}; {} pixels, {non_background} not background", pixels.len() / 4);
                 }
                 Err(err) => println!("cannot import the exported dmabuf: {err}"),

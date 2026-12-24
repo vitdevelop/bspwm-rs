@@ -1,0 +1,69 @@
+name: Something doesn't work
+description: A crash, a wrong picture, a key or a command that doesn't do what it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for telling us! You don't need to know how bspwm-rs works. If something is just missing or unclear at the start, [this table](https://github.com/vitdevelop/bspwm-rs/blob/master/docs/getting-started.md#if-something-goes-wrong) may solve it faster.
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, what did you expect, and what happened?
+      placeholder: |
+        1. I pressed Super + Enter twice
+        2. I expected two terminals side by side
+        3. The second one stayed black
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: Your system
+      options:
+        - Arch Linux, or based on it
+        - Debian 13
+        - Ubuntu 26.04
+        - Ubuntu 24.04
+        - Fedora 45
+        - openSUSE Tumbleweed
+        - Alpine 3.25
+        - Another one (please name it above)
+    validations:
+      required: true
+  - type: dropdown
+    id: installed
+    attributes:
+      label: How did you install bspwm-rs?
+      options:
+        - The package from the releases page
+        - Built it myself
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release you installed. If you built it yourself, what `git rev-parse --short HEAD` prints in the `bspwm-rs` folder.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Graphics card and screens
+      description: Only for problems with the picture, the screens or the speed.
+      placeholder: AMD Radeon 780M, laptop screen and one 4K monitor at 150 %
+  - type: textarea
+    id: log
+    attributes:
+      label: The log
+      description: |
+        `journalctl -b -t bspwm-rs` if you came through a login screen, otherwise the file `~/.local/state/bspwm-rs.log`. Please read it before you paste it: it can contain names of programs and files.
+      render: text
+  - type: textarea
+    id: settings
+    attributes:
+      label: Your settings
+      description: The lines of your `bspwmrc` or `sxhkdrc` that have to do with it, if any.
+      render: sh

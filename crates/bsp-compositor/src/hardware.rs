@@ -20,6 +20,28 @@ const REFRESH_TOLERANCE_MHZ: i32 = 500;
 /// Every virtual output is named this followed by a number (`HEADLESS-1`).
 pub const HEADLESS_PREFIX: &str = "HEADLESS-";
 
+/// What a screen says it is (EDID), kept here for one that is turned off and
+/// so has no `Output`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OutputIdentity {
+    /// Manufacturer.
+    pub make: String,
+    /// Model name.
+    pub model: String,
+    /// The text `wl_output.description` gives.
+    pub description: String,
+    /// Size in millimetres, 0 when unknown.
+    pub physical_size: (i32, i32),
+}
+
+impl OutputIdentity {
+    /// The identity of `output`.
+    pub fn of(output: &smithay::output::Output) -> Self {
+        let props = output.physical_properties();
+        Self { make: props.make, model: props.model, description: output.description(), physical_size: (props.size.w, props.size.h) }
+    }
+}
+
 /// One known output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HwOutput {
@@ -39,6 +61,11 @@ pub struct HwOutput {
     pub vrr_capable: bool,
     /// Variable refresh rate is on.
     pub vrr: bool,
+    /// The output is on. Off (`bspc output NAME --off`), it has no monitor and
+    /// shows nothing; the other fields are what it gets when it is turned on.
+    pub enabled: bool,
+    /// Make, model and size.
+    pub identity: OutputIdentity,
 }
 
 /// Outputs and input settings, plus queued changes.
@@ -75,7 +102,8 @@ impl HwModel {
     }
 
     /// `name`'s settings: current mode, scale, position, variable refresh
-    /// rate (`on`, `off`, or `unsupported`), then the available modes.
+    /// rate (`on`, `off`, or `unsupported`), whether it is on, then the
+    /// available modes.
     pub fn output_settings(&self, name: &str) -> Option<String> {
         let o = self.outputs.iter().find(|o| o.name == name)?;
         let modes: Vec<String> = o.modes.iter().map(|m| format_mode(*m)).collect();
@@ -85,13 +113,14 @@ impl HwModel {
             (false, false) => "unsupported",
         };
         Some(format!(
-            "mode {}\nscale {}\ntransform {}\nposition {} {}\nvrr {}\nmodes {}\n",
+            "mode {}\nscale {}\ntransform {}\nposition {} {}\nvrr {}\nstate {}\nmodes {}\n",
             format_mode(o.mode),
             o.scale,
             o.transform.name(),
             o.position.0,
             o.position.1,
             vrr,
+            if o.enabled { "on" } else { "off" },
             modes.join(" ")
         ))
     }
@@ -136,9 +165,25 @@ impl HwModel {
             }
             _ => {}
         }
+        // A virtual output does not count: nobody could see the way back.
+        let another_on = self.outputs.iter().any(|o| o.enabled && o.name != name && !o.name.starts_with(HEADLESS_PREFIX));
         let Some(o) = self.outputs.iter_mut().find(|o| o.name == name) else {
             return Err(format!("output: unknown output '{name}'.\n"));
         };
+        if let OutputAction::SetEnabled(on) = action {
+            if name.starts_with(HEADLESS_PREFIX) {
+                return Err(format!("output: '{name}' is a virtual output; take it away with --remove.\n"));
+            }
+            if !on && !another_on {
+                return Err(format!("output: '{name}' is the only screen that is on.\n"));
+            }
+            if o.enabled != *on {
+                o.enabled = *on;
+                self.pending_outputs.push((name.to_string(), action.clone()));
+            }
+            return Ok(());
+        }
+        let enabled = o.enabled;
         let action = match action {
             OutputAction::SetMode(wanted) => {
                 let Some(mode) = resolve_mode(&o.modes, *wanted) else {
@@ -182,25 +227,36 @@ impl HwModel {
                 o.vrr = *on;
                 action.clone()
             }
-            OutputAction::CreateHeadless(_) | OutputAction::Remove => return Ok(()),
+            OutputAction::CreateHeadless(_) | OutputAction::Remove | OutputAction::SetEnabled(_) => return Ok(()),
         };
-        self.pending_outputs.push((name.to_string(), action));
+        // An output that is off gets its settings when it is turned on.
+        if enabled {
+            self.pending_outputs.push((name.to_string(), action));
+        }
         Ok(())
     }
 
     /// The actions that bring each output named in `names` back to how
     /// `before` had it, only where it differs now: transform, mode, position,
     /// scale, then variable refresh rate (after the mode, as
-    /// `output_management::evaluate` orders them). For an output
+    /// `output_management::evaluate` orders them). One that was on is turned on
+    /// before that, and those that were off are turned off last, so that there
+    /// is always one on. For an output
     /// configuration whose apply failed half-way: queued with
     /// [`Self::set_outputs`], they undo what did get applied. An output missing
     /// from either side (a virtual one just removed) is skipped.
     pub fn restore_actions(&self, before: &[HwOutput], names: &[String]) -> Vec<(String, OutputAction)> {
         let mut actions = Vec::new();
+        let mut off = Vec::new();
         for name in names {
             let (Some(was), Some(now)) = (before.iter().find(|o| &o.name == name), self.outputs.iter().find(|o| &o.name == name)) else {
                 continue;
             };
+            match (was.enabled, now.enabled) {
+                (true, false) => actions.push((name.clone(), OutputAction::SetEnabled(true))),
+                (false, true) => off.push((name.clone(), OutputAction::SetEnabled(false))),
+                _ => {}
+            }
             if was.transform != now.transform {
                 actions.push((name.clone(), OutputAction::SetTransform(was.transform)));
             }
@@ -217,6 +273,7 @@ impl HwModel {
                 actions.push((name.clone(), OutputAction::SetVrr(was.vrr)));
             }
         }
+        actions.extend(off);
         actions
     }
 
@@ -259,6 +316,8 @@ mod tests {
                 transform: Default::default(),
                 vrr_capable: false,
                 vrr: false,
+                enabled: true,
+                identity: Default::default(),
             }],
             input: input_model(),
             ..Default::default()
@@ -329,9 +388,74 @@ mod tests {
             transform: Default::default(),
             vrr_capable: false,
             vrr: false,
+            enabled: true,
+            identity: Default::default(),
         });
         m.set_output("HEADLESS-1", &OutputAction::Remove).unwrap();
         assert_eq!(m.pending_outputs.len(), 2);
+    }
+
+    fn second(m: &mut HwModel) {
+        let mut o = m.outputs[0].clone();
+        o.name = "DP-1".to_string();
+        o.position = (1920, 0);
+        m.outputs.push(o);
+    }
+
+    #[test]
+    fn the_only_output_that_is_on_stays_on() {
+        let mut m = model();
+        assert!(m.set_output("HDMI-A-1", &OutputAction::SetEnabled(false)).unwrap_err().contains("only screen"));
+        second(&mut m);
+        // A virtual one next to it does not count.
+        m.outputs[1].name = "HEADLESS-1".to_string();
+        assert!(m.set_output("HDMI-A-1", &OutputAction::SetEnabled(false)).unwrap_err().contains("only screen"));
+        m.outputs[1].name = "DP-1".to_string();
+        m.set_output("HDMI-A-1", &OutputAction::SetEnabled(false)).unwrap();
+        assert!(m.set_output("DP-1", &OutputAction::SetEnabled(false)).unwrap_err().contains("only screen"));
+        assert_eq!(m.pending_outputs, vec![("HDMI-A-1".to_string(), OutputAction::SetEnabled(false))]);
+        assert!(m.output_settings("HDMI-A-1").unwrap().contains("state off\n"));
+        assert!(m.output_settings("DP-1").unwrap().contains("state on\n"));
+        // Both directions in one configuration, the new one first.
+        let swap = [("HDMI-A-1".to_string(), OutputAction::SetEnabled(true)), ("DP-1".to_string(), OutputAction::SetEnabled(false))];
+        m.set_outputs(&swap).unwrap();
+        assert_eq!(m.outputs.iter().map(|o| o.enabled).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn settings_of_an_output_that_is_off_are_kept_for_later() {
+        let mut m = model();
+        second(&mut m);
+        m.set_output("DP-1", &OutputAction::SetEnabled(false)).unwrap();
+        m.pending_outputs.clear();
+        m.set_output("DP-1", &OutputAction::SetScale(2.0)).unwrap();
+        // Already off: nothing to do.
+        m.set_output("DP-1", &OutputAction::SetEnabled(false)).unwrap();
+        assert!(m.pending_outputs.is_empty());
+        assert_eq!(m.outputs[1].scale, 2.0);
+        // A virtual output is removed instead.
+        m.outputs[1].name = "HEADLESS-1".to_string();
+        assert!(m.set_output("HEADLESS-1", &OutputAction::SetEnabled(true)).unwrap_err().contains("--remove"));
+    }
+
+    #[test]
+    fn restore_actions_turn_on_first_and_off_last() {
+        let mut m = model();
+        second(&mut m);
+        m.outputs[1].enabled = false;
+        let before = m.outputs.clone();
+        m.outputs[0].enabled = false;
+        m.outputs[1].enabled = true;
+        m.outputs[0].scale = 2.0;
+        let names = vec!["DP-1".to_string(), "HDMI-A-1".to_string()];
+        assert_eq!(
+            m.restore_actions(&before, &names),
+            vec![
+                ("HDMI-A-1".to_string(), OutputAction::SetEnabled(true)),
+                ("HDMI-A-1".to_string(), OutputAction::SetScale(1.0)),
+                ("DP-1".to_string(), OutputAction::SetEnabled(false)),
+            ]
+        );
     }
 
     #[test]
@@ -378,6 +502,8 @@ mod tests {
             transform: Default::default(),
             vrr_capable: false,
             vrr: false,
+            enabled: true,
+            identity: Default::default(),
         });
         assert!(m.set_output("HEADLESS-1", &OutputAction::SetVrr(true)).unwrap_err().contains("virtual output"));
         m.set_output("HEADLESS-1", &OutputAction::SetVrr(false)).unwrap();
@@ -397,6 +523,8 @@ mod tests {
             transform: Default::default(),
             vrr_capable: true,
             vrr: true,
+            enabled: true,
+            identity: Default::default(),
         });
         let before = m.outputs.clone();
         let names = vec!["HDMI-A-1".to_string(), "DP-1".to_string()];

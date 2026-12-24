@@ -363,6 +363,13 @@ pub(crate) fn sync_keyboard_focus<Bd: Backend + 'static>(state: &mut State<Bd>) 
     if exclusive_layer_has_keyboard(state, current.as_ref()) {
         return;
     }
+    // So is the popup of an X11 program that grabbed the keyboard.
+    if let Some(target) = crate::xwayland::grab_target(state) {
+        if current.as_ref() != Some(&target) {
+            keyboard.set_focus(state, Some(target), SERIAL_COUNTER.next_serial());
+        }
+        return;
+    }
     // A desktop with windows but no focused node (its focus was cleared)
     // gets its most recent window back.
     if let Some((mi, di)) = state
@@ -384,8 +391,24 @@ pub(crate) fn sync_keyboard_focus<Bd: Backend + 'static>(state: &mut State<Bd>) 
         .and_then(|window| crate::focus::focus_target_of(&window));
     if wanted != current {
         tracing::debug!("keyboard focus follows the focused node");
-        keyboard.set_focus(state, wanted, SERIAL_COUNTER.next_serial());
+        match wanted {
+            Some(target) => keyboard.set_focus(state, Some(target), SERIAL_COUNTER.next_serial()),
+            None => clear_keyboard_focus(state),
+        }
     }
+}
+
+/// Takes the keyboard away from whatever has it.
+///
+/// Smithay reports a new focus (`SeatHandler::focus_changed`) but not the loss
+/// of it, so what has to know is told here: an open X11 launcher got its keys
+/// through the X11 window that lost the focus, and may need them itself now.
+pub(crate) fn clear_keyboard_focus<Bd: Backend + 'static>(state: &mut State<Bd>) {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+    keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
+    crate::xwayland::keyboard_focus_changed(state, None);
 }
 
 /// Whether `current` (the keyboard's focus) is a live layer surface with
@@ -399,6 +422,12 @@ fn exclusive_layer_has_keyboard<Bd: Backend + 'static>(state: &State<Bd>, curren
     current.and_then(|t| t.wl_surface()).is_some_and(|surface| {
         smithay::reexports::wayland_server::Resource::is_alive(&*surface) && crate::layers::holds_exclusive_focus(state, &surface)
     })
+}
+
+/// Whether a launcher keeps the keyboard from the windows: an exclusive layer
+/// surface, or the popup of an X11 program that grabbed it.
+fn popup_has_keyboard<Bd: Backend + 'static>(state: &State<Bd>, current: Option<&crate::focus::FocusTarget>) -> bool {
+    exclusive_layer_has_keyboard(state, current) || crate::xwayland::grab_target(state).is_some()
 }
 
 /// Warps the pointer to `location` (global logical coordinates) and tells
@@ -623,9 +652,9 @@ pub(crate) fn locate_window<Bd: Backend + 'static>(
     state: &State<Bd>,
     window_id: bsp_core::id::WindowId,
 ) -> Option<(usize, usize, NodeId)> {
-    for mi in 0..state.wm.monitors.len() {
-        for di in 0..state.wm.monitors[mi].desktops.len() {
-            let tree = &state.wm.monitors[mi].desktops[di].tree;
+    for (mi, monitor) in state.wm.monitors.iter().enumerate() {
+        for (di, desktop) in monitor.desktops.iter().enumerate() {
+            let tree = &desktop.tree;
             let mut n = tree.first_extrema(tree.root);
             while let Some(id) = n {
                 if tree
@@ -681,7 +710,7 @@ pub(crate) fn set_focus<Bd: Backend + 'static>(
     // tree, but the keyboard stays with the lock or layer surface;
     // `sync_keyboard_focus` gives the window it after unlock or once the
     // layer surface is gone.
-    if state.protocols.session_lock.locked || exclusive_layer_has_keyboard(state, keyboard.current_focus().as_ref()) {
+    if state.protocols.session_lock.locked || popup_has_keyboard(state, keyboard.current_focus().as_ref()) {
         sync_keyboard_focus(state);
         return;
     }
@@ -708,7 +737,7 @@ pub fn focus_node<Bd: Backend + 'static>(state: &mut State<Bd>, mi: usize, di: u
     };
     // Locked: a window mapped behind the lock must not take the keyboard,
     // nor one mapped while a launcher holds it.
-    if state.protocols.session_lock.locked || exclusive_layer_has_keyboard(state, keyboard.current_focus().as_ref()) {
+    if state.protocols.session_lock.locked || popup_has_keyboard(state, keyboard.current_focus().as_ref()) {
         sync_keyboard_focus(state);
         return;
     }

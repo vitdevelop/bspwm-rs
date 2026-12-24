@@ -478,10 +478,10 @@ fn apply_hardware_changes<Bd: Backend + 'static>(
     use bsp_ipc::command::OutputAction;
     use smithay::output::Scale;
 
-    let outputs = std::mem::take(&mut state.adapter.hw.pending_outputs);
+    let mut outputs: std::collections::VecDeque<_> = std::mem::take(&mut state.adapter.hw.pending_outputs).into();
     let mut first_error: Option<String> = None;
 
-    for (name, action) in outputs {
+    while let Some((name, action)) = outputs.pop_front() {
         // Virtual outputs come and go here; nothing else applies to a name that
         // does not exist yet.
         match &action {
@@ -492,6 +492,23 @@ fn apply_hardware_changes<Bd: Backend + 'static>(
             OutputAction::Remove => {
                 if let Err(msg) = crate::headless::remove(state, &name, events) {
                     first_error.get_or_insert(msg);
+                }
+                continue;
+            }
+            OutputAction::SetEnabled(on) => {
+                // Turning it on or off reports its own events: what came before
+                // goes out first.
+                let before = std::mem::take(events);
+                if !before.is_empty() {
+                    broadcast_events(state, &before);
+                }
+                let done = if *on { crate::lifecycle::turn_on(state, &name) } else { crate::lifecycle::turn_off(state, &name) };
+                if let Err(msg) = done {
+                    first_error.get_or_insert(msg);
+                }
+                // The settings an output comes back with go before the rest.
+                for change in std::mem::take(&mut state.adapter.hw.pending_outputs).into_iter().rev() {
+                    outputs.push_front(change);
                 }
                 continue;
             }
@@ -508,7 +525,7 @@ fn apply_hardware_changes<Bd: Backend + 'static>(
                 output.set_preferred(wl_mode);
                 output.change_current_state(Some(wl_mode), None, None, None);
             }
-            OutputAction::CreateHeadless(_) | OutputAction::Remove => {}
+            OutputAction::CreateHeadless(_) | OutputAction::Remove | OutputAction::SetEnabled(_) => {}
             OutputAction::SetMode(mode) => match state.backend_data.set_output_mode(&output, mode) {
                 Ok(wl_mode) => output.change_current_state(Some(wl_mode), None, None, None),
                 Err(msg) => {

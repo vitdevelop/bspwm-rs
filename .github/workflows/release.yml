@@ -1,0 +1,89 @@
+# Builds a package for every supported Linux system, each in a container of that
+# system: the names and versions of the libraries differ between them.
+#
+# Release: set the version in Cargo.toml, commit, then
+#   git tag v0.1.0 && git push origin v0.1.0
+# Started by hand (Actions, Release, Run workflow) it only builds the packages,
+# to download from the run's page; it publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+
+  package:
+    needs: version
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:trixie
+          - ubuntu:24.04
+          - ubuntu:26.04
+          - fedora:45
+          - opensuse/tumbleweed
+          - alpine:3.25
+          - archlinux:latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the Arch package counts the commits
+      - name: Build and test
+        run: docker run --rm -v "$PWD":/src:ro -v "$PWD/dist":/dist "$IMAGE" sh /src/packaging/release/build.sh
+        env:
+          IMAGE: ${{ matrix.image }}
+      - name: Install it in a clean system
+        run: docker run --rm -v "$PWD/packaging":/packaging:ro -v "$PWD/dist":/dist:ro "$IMAGE" sh /packaging/release/try-install.sh
+        env:
+          IMAGE: ${{ matrix.image }}
+      - name: Name for the upload
+        id: name
+        run: echo "name=$(basename dist/bspwm-rs-*)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: dist/bspwm-rs-*
+          if-no-files-found: error
+
+  publish:
+    # Only when every package was built, installed and tested.
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release
+        run: |
+          cd dist
+          sha256sum bspwm-rs-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "bspwm-rs ${GITHUB_REF_NAME#v}" --generate-notes \
+            --notes "How to install: [README](https://github.com/$GITHUB_REPOSITORY#install)." bspwm-rs-* SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

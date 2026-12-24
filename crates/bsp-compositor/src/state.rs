@@ -177,6 +177,26 @@ pub trait Backend {
             (false, Ok(()))
         }
     }
+    /// Stops driving `output` and turns its screen off (`bspc output --off`),
+    /// remembering what [`Backend::enable_output`] needs. Only the hardware:
+    /// `crate::lifecycle::turn_off` does the rest. The default refuses.
+    fn disable_output(state: &mut State<Self>, output: &smithay::output::Output) -> Result<(), String>
+    where
+        Self: Sized + 'static,
+    {
+        let _ = (state, output);
+        Err("output: this backend cannot turn an output off.\n".to_string())
+    }
+    /// Drives the output `name`, turned off by [`Backend::disable_output`],
+    /// again: it is mapped with a monitor, as when it is plugged in
+    /// (`crate::lifecycle::turn_on`). The default refuses.
+    fn enable_output(state: &mut State<Self>, name: &str) -> Result<(), String>
+    where
+        Self: Sized + 'static,
+    {
+        let _ = (state, name);
+        Err("output: this backend cannot turn an output on.\n".to_string())
+    }
     /// Sets one libinput option (`bspc input DEVICE --tap on`) on the
     /// device whose key (`crate::input_config::DeviceInfo::key`) is
     /// `key`. The default rejects: the nested backend has no libinput
@@ -291,6 +311,10 @@ pub struct State<Bd: Backend + 'static> {
     pub shm_state: ShmState,
     /// XWayland: display sockets, the running server and its window manager (`crate::xwayland`).
     pub xwayland: crate::xwayland::XWaylandState,
+    /// The monitors of the outputs that are turned off (`bspc output --off`),
+    /// out of `wm` and without windows, for when they are turned on again
+    /// (`crate::lifecycle`).
+    pub off_monitors: Vec<bsp_ipc::exec::WithdrawnMonitor>,
     /// The the protocols protocol globals (`crate::protocols`).
     pub protocols: crate::protocols::Protocols<Bd>,
     /// `zwp_linux_dmabuf_v1` bookkeeping; its global is created by
@@ -482,6 +506,7 @@ impl<Bd: Backend + 'static> State<Bd> {
             shm_state,
             protocols,
             xwayland: crate::xwayland::XWaylandState::default(),
+            off_monitors: Vec::new(),
             dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
             seat_state,
             xdg_shell_state,
@@ -652,6 +677,7 @@ impl<Bd: Backend + 'static> SeatHandler for State<Bd> {
         crate::protocols::keyboard_focus_changed(self, seat, surface.as_ref());
         self.activate_x11_focus(surface.as_ref());
         self.update_activated(surface.as_ref());
+        crate::xwayland::keyboard_focus_changed(self, focused);
     }
 
     fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: LedState) {

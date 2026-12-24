@@ -11,6 +11,7 @@
 use std::sync::mpsc;
 
 use smithay::reexports::calloop::channel::Sender;
+use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
 use x11rb::rust_connection::RustConnection;
 
@@ -33,6 +34,10 @@ pub struct X11Extra {
     pub below: bool,
     /// `_NET_WM_STATE` includes `_NET_WM_STATE_STICKY`.
     pub sticky: bool,
+    /// Where the X server has the window, frame included (`None`: not read).
+    /// `X11Surface::last_configure` can be older: Smithay leaves out the moves of
+    /// a window that was not override-redirect yet when it moved.
+    pub position: Option<(i32, i32)>,
 }
 
 /// The `_NET_WM_STATE` of a managed window, as bspwm writes it.
@@ -80,6 +85,8 @@ pub enum Job {
     },
     /// The window's `_NET_WM_DESKTOP` (bspwm `ewmh_set_wm_desktop()`).
     SetWmDesktop(u32, u32),
+    /// Whether an X11 client holds the keyboard (`XGrabKeyboard`), asked for this window.
+    Grabbed(u32),
 }
 
 /// A worker's answer.
@@ -91,6 +98,8 @@ pub enum Reply {
     Emulated(u32, Option<(i32, i32)>),
     /// [`Job::Clients`]'s result (`None` if the server did not say).
     Clients(Option<usize>),
+    /// [`Job::Grabbed`]'s result (`false` if the server did not say).
+    Grabbed(u32, bool),
 }
 
 /// The handle the compositor keeps: jobs go in here.
@@ -124,6 +133,7 @@ pub fn spawn(display: u32, replies: Sender<Reply>) -> Option<XWorker> {
                         Job::Extra(w) => replies.send(Reply::Extra(w, X11Extra::default())),
                         Job::Emulated(w) => replies.send(Reply::Emulated(w, None)),
                         Job::Clients => replies.send(Reply::Clients(None)),
+                        Job::Grabbed(w) => replies.send(Reply::Grabbed(w, false)),
                         Job::Kill(_) | Job::SetNetState(..) | Job::SetDesktops { .. } | Job::SetWmDesktop(..) => Ok(()),
                     };
                     continue;
@@ -140,6 +150,10 @@ pub fn spawn(display: u32, replies: Sender<Reply>) -> Option<XWorker> {
                     Job::Clients => {
                         let count = foreign_x_clients(c);
                         (Some(Reply::Clients(count)), count.is_none())
+                    }
+                    Job::Grabbed(w) => {
+                        let grabbed = keyboard_grabbed(c);
+                        (Some(Reply::Grabbed(w, grabbed == Some(true))), grabbed.is_none())
                     }
                     Job::SetNetState(w, net) => (None, write_net_state(c, w, net).is_none()),
                     Job::SetDesktops { names, current } => (None, write_desktops(c, &names, current).is_none()),
@@ -270,7 +284,25 @@ fn read_extra(conn: &RustConnection, window: u32) -> Option<X11Extra> {
             extra.sticky = has(b"_NET_WM_STATE_STICKY");
         }
     }
+    if let Ok(reply) = conn.get_geometry(window).ok()?.reply() {
+        extra.position = Some((i32::from(reply.x), i32::from(reply.y)));
+    }
     Some(extra)
+}
+
+/// Whether an X11 client holds the keyboard (`None` if the server did not say).
+///
+/// X has no request for it, but it refuses a second grab, so this tries one and
+/// lets go of it at once. Both requests leave in one write: the server handles
+/// them in a row, and a program that wants the keyboard is not refused because of us.
+fn keyboard_grabbed(conn: &RustConnection) -> Option<bool> {
+    use x11rb::protocol::xproto::{GrabMode, GrabStatus};
+    let root = conn.setup().roots.first()?.root;
+    let grab = conn.grab_keyboard(false, root, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC).ok()?;
+    let release = conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok()?;
+    let status = grab.reply().ok()?.status;
+    release.check().ok()?;
+    Some(status == GrabStatus::ALREADY_GRABBED)
 }
 
 /// The size Xwayland emulates for `window`: a game that changed the video mode

@@ -136,6 +136,15 @@ pub struct XWaylandState {
     awaiting_rules: std::collections::HashMap<u32, u64>,
     /// X11 windows shown but not managed (override-redirect, menus, …).
     unmanaged: Vec<Window>,
+    /// Where the X server has those of them that Smithay has elsewhere
+    /// (`place_unmanaged`), until they move again.
+    positions: std::collections::HashMap<u32, (i32, i32)>,
+    /// The one of them that gets the keys, because its program holds the
+    /// keyboard as far as X is concerned (`watch_grab`).
+    grabber: Option<u32>,
+    /// Those of them whose grab is being looked for: which map
+    /// ([`Self::map_serial`]) and how many times the X server was asked.
+    grab_watch: std::collections::HashMap<u32, (u64, usize)>,
     /// The desktop list last written on the root window (`publish_ewmh`).
     published_desktops: Option<(Vec<String>, u32)>,
     /// `bspc config ignore_ewmh_struts`: do not reserve space for panels.
@@ -154,13 +163,28 @@ pub struct XWaylandState {
 /// How long a new X11 window waits for its properties before it is managed without them.
 const MAP_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// When to ask whether a new X11 popup's program holds the keyboard. rofi and
+/// dmenu grab it around the time their window appears, and try for up to a second.
+const GRAB_CHECKS: [std::time::Duration; 6] = [
+    std::time::Duration::ZERO,
+    std::time::Duration::from_millis(30),
+    std::time::Duration::from_millis(60),
+    std::time::Duration::from_millis(120),
+    std::time::Duration::from_millis(300),
+    std::time::Duration::from_millis(500),
+];
+
+/// How often to ask whether such a program still holds it.
+const GRAB_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// What the X worker's answer to [`Job::Extra`] completes.
 enum Pending {
     /// A managed window that maps once its type and state are known, and
     /// which map that is ([`XWaylandState::map_serial`]).
     Map(Box<X11Surface>, u64),
-    /// An override-redirect window (already shown) whose struts are still unknown.
-    Struts,
+    /// An override-redirect window (already shown) whose struts are still
+    /// unknown, and whether its position is too: `true` until it is seen to move.
+    Unmanaged { place: bool },
 }
 
 /// How long `Xwayland` is kept after its last window went away before it is
@@ -321,11 +345,17 @@ fn handle_reply<Bd: Backend + 'static>(state: &mut State<Bd>, reply: Reply) {
                     finish_map(state, *surface, extra);
                 }
             }
-            Some(Pending::Struts) => apply_struts(state, extra.struts),
+            Some(Pending::Unmanaged { place }) => {
+                if let Some(position) = extra.position.filter(|_| place) {
+                    place_unmanaged(state, window, position);
+                }
+                apply_struts(state, extra.struts);
+            }
             None if state.xwayland.timed_out.remove(&window) => apply_struts(state, extra.struts),
             None => {}
         },
         Reply::Clients(clients) => idle_check(state, clients),
+        Reply::Grabbed(window, grabbed) => grab_answer(state, window, grabbed),
         Reply::Emulated(window, size) => {
             state.xwayland.emulated_asked.remove(&window);
             if state.xwayland.emulated.insert(window, size) != Some(size) {
@@ -334,6 +364,134 @@ fn handle_reply<Bd: Backend + 'static>(state: &mut State<Bd>, reply: Reply) {
             }
         }
     }
+}
+
+/// Shows the override-redirect window `id` where the X server has it.
+///
+/// rofi creates its window, moves it to the middle and only then makes it
+/// override-redirect. Smithay drops that move (it is not told to a window
+/// manager that would have to decide it), so the window was drawn in the corner.
+fn place_unmanaged<Bd: Backend + 'static>(state: &mut State<Bd>, id: u32, position: (i32, i32)) {
+    let of_id = |w: &&Window| w.x11_surface().is_some_and(|x| x.window_id() == id);
+    let Some(element) = state.xwayland.unmanaged.iter().find(of_id).cloned() else {
+        return;
+    };
+    let Some(x11) = element.x11_surface() else {
+        return;
+    };
+    let known = x11.last_configure();
+    if known.loc == position.into() {
+        return;
+    }
+    state.xwayland.positions.insert(id, position);
+    let loc = (Rectangle::new(position.into(), known.size) - x11.frame_extents()).loc;
+    state.space.map_element(element, loc, false);
+    state.backend_data.queue_redraw();
+}
+
+/// Starts looking for a keyboard grab by the program of the X11 popup `id`.
+///
+/// A launcher made for X (rofi before 2.0, dmenu) grabs the keyboard on the root
+/// window. Xwayland tells a compositor only about grabs on other windows
+/// (`zwp_xwayland_keyboard_grab_v1`), and gets no keys itself while a Wayland
+/// window, or none, has the focus: the launcher opened and could not be used or
+/// closed. So while there is such a grab, the popup gets the keyboard. Without one
+/// it does not: a popup of an X11 program must not take what is being typed
+/// elsewhere. The X server does not say whose grab it is; the newest popup is taken
+/// for its owner.
+fn watch_grab<Bd: Backend + 'static>(state: &mut State<Bd>, id: u32) {
+    let serial = next_map_serial(state);
+    state.xwayland.grab_watch.insert(id, (serial, 0));
+    ask_grab_after(state, id, serial, GRAB_CHECKS[0]);
+}
+
+/// Asks the X server about a grab in `delay`, if the popup is still being watched then.
+fn ask_grab_after<Bd: Backend + 'static>(state: &mut State<Bd>, id: u32, serial: u64, delay: std::time::Duration) {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    let ask = move |state: &mut State<Bd>| {
+        // An X11 window has the focus: the keys go to Xwayland, which hands them to
+        // the grab by itself. Asking would also tell that window that the keyboard
+        // was grabbed. `keyboard_focus_changed` starts again when this changes.
+        let current = state.xwayland.grab_watch.get(&id).is_some_and(|(s, _)| *s == serial);
+        if current && (x11_has_keyboard(state) && state.xwayland.grabber != Some(id) || !submit(state, Job::Grabbed(id))) {
+            state.xwayland.grab_watch.remove(&id);
+        }
+    };
+    if delay.is_zero() {
+        ask(state);
+        return;
+    }
+    let _ = state.handle.insert_source(Timer::from_duration(delay), move |_, _, state| {
+        ask(state);
+        TimeoutAction::Drop
+    });
+}
+
+/// The X server said whether the keyboard is grabbed ([`watch_grab`]).
+fn grab_answer<Bd: Backend + 'static>(state: &mut State<Bd>, id: u32, grabbed: bool) {
+    let Some((serial, asked)) = state.xwayland.grab_watch.get_mut(&id) else {
+        return;
+    };
+    let serial = *serial;
+    *asked += 1;
+    let next = if grabbed { Some(GRAB_RECHECK) } else { GRAB_CHECKS.get(*asked).copied() };
+    let held = state.xwayland.grabber == Some(id);
+    if grabbed && state.xwayland.grabber.is_none() {
+        tracing::info!(window = id, "an X11 program grabbed the keyboard: its window gets the keys");
+        state.xwayland.grabber = Some(id);
+        crate::input::sync_keyboard_focus(state);
+    } else if !grabbed && held {
+        tracing::info!(window = id, "the X11 program let go of the keyboard");
+        state.xwayland.grabber = None;
+        state.xwayland.grab_watch.remove(&id);
+        crate::input::sync_keyboard_focus(state);
+        return;
+    }
+    match next {
+        Some(delay) => ask_grab_after(state, id, serial, delay),
+        None => {
+            state.xwayland.grab_watch.remove(&id);
+        }
+    }
+}
+
+/// Whether an X11 window has the keyboard focus.
+fn x11_has_keyboard<Bd: Backend + 'static>(state: &State<Bd>) -> bool {
+    let focus = state.seat.get_keyboard().and_then(|k| k.current_focus());
+    matches!(focus, Some(crate::focus::FocusTarget::X11(_)))
+}
+
+/// Where the keys go while an X11 program holds the keyboard ([`watch_grab`]):
+/// its popup, once that has a surface.
+pub(crate) fn grab_target<Bd: Backend + 'static>(state: &State<Bd>) -> Option<crate::focus::FocusTarget> {
+    let id = state.xwayland.grabber?;
+    let window = state.xwayland.unmanaged.iter().find(|w| w.x11_surface().is_some_and(|x| x.window_id() == id))?;
+    // Its surface and not the X11 window: that one would also become X's input
+    // focus, which a grab does not change.
+    let surface = smithay::wayland::seat::WaylandFocus::wl_surface(window)?.into_owned();
+    Some(crate::focus::FocusTarget::Surface(surface))
+}
+
+/// The keyboard focus moved. If it went from an X11 window to another program,
+/// an X11 popup that is open may need it now ([`watch_grab`]).
+pub(crate) fn keyboard_focus_changed<Bd: Backend + 'static>(state: &mut State<Bd>, focused: Option<&crate::focus::FocusTarget>) {
+    if state.xwayland.unmanaged.is_empty() || state.xwayland.grabber.is_some() || matches!(focused, Some(crate::focus::FocusTarget::X11(_))) {
+        return;
+    }
+    // Later: the keyboard is locked while it tells about its focus.
+    state.handle.insert_idle(|state| {
+        // The answer is the same for all of them; the newest is the likely one.
+        let newest = state.xwayland.unmanaged.iter().rev().filter_map(|w| w.x11_surface()).find(|x| may_grab(x)).map(|x| x.window_id());
+        if let Some(id) = newest.filter(|id| !state.xwayland.grab_watch.contains_key(id)) {
+            watch_grab(state, id);
+        }
+    });
+}
+
+/// Whether the program of this popup may want the keyboard: any but a tooltip
+/// or a notification.
+fn may_grab(window: &X11Surface) -> bool {
+    !matches!(window.window_type(), Some(WmWindowType::Tooltip | WmWindowType::Notification))
 }
 
 /// Kills the X11 client that owns `window`, as `XKillClient` does; the worker
@@ -527,6 +685,15 @@ fn forget_window<Bd: Backend + 'static>(state: &mut State<Bd>, window: &Window) 
         state.space.unmap_elem(window);
     }
     state.xwayland.unmanaged.retain(|w| w != window);
+    if let Some(x11) = window.x11_surface() {
+        let id = x11.window_id();
+        state.xwayland.positions.remove(&id);
+        state.xwayland.grab_watch.remove(&id);
+        if state.xwayland.grabber == Some(id) {
+            state.xwayland.grabber = None;
+            crate::input::sync_keyboard_focus(state);
+        }
+    }
     state.backend_data.queue_redraw();
 }
 
@@ -997,15 +1164,19 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         if !is_running(self, xwm) {
             return;
         }
-        // Shown at once; a strut it may carry is applied when the answer arrives.
+        // Shown at once; a strut it may carry is applied, and a position Smithay
+        // missed is corrected, when the answer arrives.
         let id = window.window_id();
         let element = Window::new_x11_window(window.clone());
         self.space.map_element(element.clone(), visible_rect(&window).loc, true);
         self.xwayland.unmanaged.push(element);
         self.backend_data.queue_redraw();
-        self.xwayland.pending.insert(id, Pending::Struts);
+        self.xwayland.pending.insert(id, Pending::Unmanaged { place: true });
         if !submit(self, Job::Extra(id)) {
             self.xwayland.pending.remove(&id);
+        }
+        if may_grab(&window) {
+            watch_grab(self, id);
         }
     }
 
@@ -1089,6 +1260,12 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         // Unmanaged windows move themselves.
         if let Some(element) = window_of(self, &window) {
             if self.xwayland.unmanaged.contains(&element) {
+                // Newer than what the worker may still answer.
+                let id = window.window_id();
+                self.xwayland.positions.remove(&id);
+                if let Some(Pending::Unmanaged { place }) = self.xwayland.pending.get_mut(&id) {
+                    *place = false;
+                }
                 self.space.map_element(element, (geometry - window.frame_extents()).loc, false);
                 self.backend_data.queue_redraw();
             }
@@ -1116,7 +1293,9 @@ impl<Bd: Backend + 'static> XwmHandler for State<Bd> {
         if matches!(property, WmWindowProperty::FrameExtents) {
             if let Some(element) = window_of(self, &window) {
                 if self.xwayland.unmanaged.contains(&element) {
-                    self.space.map_element(element, visible_rect(&window).loc, false);
+                    let known = window.last_configure();
+                    let loc = self.xwayland.positions.get(&window.window_id()).map_or(known.loc, |p| (*p).into());
+                    self.space.map_element(element, (Rectangle::new(loc, known.size) - window.frame_extents()).loc, false);
                     self.backend_data.queue_redraw();
                 } else {
                     self.request_sync();

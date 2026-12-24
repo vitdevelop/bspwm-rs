@@ -636,7 +636,7 @@ fn main() {
                 let mut bytes = Vec::new();
                 let _ = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0));
                 let _ = file.read_to_end(&mut bytes);
-                let bg = bytes.chunks_exact(4).filter(|p| p[0] == 0x14 && p[1] == 0x14 && p[2] == 0x14).count();
+                let bg = bytes.as_chunks::<4>().0.iter().filter(|p| p[0] == 0x14 && p[1] == 0x14 && p[2] == 0x14).count();
                 println!("captured {} pixels, {} are the compositor background (0x141414)", bytes.len() / 4, bg);
             }
             let _ = std::fs::remove_file(&path);

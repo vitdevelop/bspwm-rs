@@ -480,7 +480,7 @@ pub(crate) fn unmap_window<Bd: Backend + 'static>(state: &mut State<Bd>, window:
             .and_then(|t| t.wl_surface().map(|s| s.into_owned()))
             .is_some_and(|s| s == *surface);
         if holds {
-            keyboard.set_focus(state, None, smithay::utils::SERIAL_COUNTER.next_serial());
+            crate::input::clear_keyboard_focus(state);
         }
     }
 

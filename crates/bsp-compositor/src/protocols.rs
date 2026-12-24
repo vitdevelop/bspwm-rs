@@ -479,6 +479,10 @@ pub fn shortcuts_inhibited<Bd: Backend + 'static>(state: &State<Bd>) -> bool {
     if x11_keyboard_grab(state) {
         return true;
     }
+    let current = state.seat.get_keyboard().and_then(|k| k.current_focus());
+    if current.is_some() && current == crate::xwayland::grab_target(state) {
+        return true;
+    }
     let Some(focus) = state
         .seat
         .get_keyboard()

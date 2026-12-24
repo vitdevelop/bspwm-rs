@@ -503,7 +503,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                 app.size = (width, height);
                 println!("configured {width}x{height}");
                 let names: Vec<&str> = states
-                    .chunks_exact(4)
+                    .as_chunks::<4>().0.iter()
                     .map(|c| match u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) {
                         1 => "maximized",
                         2 => "fullscreen",
@@ -518,7 +518,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
             }
             xdg_toplevel::Event::WmCapabilities { capabilities } => {
                 let names: Vec<&str> = capabilities
-                    .chunks_exact(4)
+                    .as_chunks::<4>().0.iter()
                     .map(|c| match u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) {
                         1 => "window_menu",
                         2 => "maximize",

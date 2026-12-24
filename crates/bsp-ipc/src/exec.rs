@@ -295,10 +295,133 @@ pub fn remove_monitor<A: Adapter>(ctx: &mut ExecCtx<A>, index: usize, keep: usiz
     keep
 }
 
-/// The monitor the desktops of the unplugged monitor `gone` go to: the last
-/// wired one in list order (bspwm's `last_wired`), or `None`.
+/// A monitor [`withdraw_monitor`] took out of the list, until
+/// [`return_monitor`] puts it back.
+#[derive(Debug, Clone)]
+pub struct WithdrawnMonitor {
+    monitor: Monitor,
+    /// The global padding, gap and border when it left: `bspc config` sets
+    /// those on every monitor in the list, and this one was not in it.
+    defaults: (bsp_core::geometry::Padding, i32, i32),
+}
+
+impl WithdrawnMonitor {
+    /// The monitor's name.
+    pub fn name(&self) -> &str {
+        &self.monitor.name
+    }
+
+    /// Gives the monitor the global settings that changed since it left, as
+    /// `bspc config` would have.
+    fn catch_up(&mut self, settings: &bsp_core::settings::Settings) {
+        let (padding, gap, border) = self.defaults;
+        let m = &mut self.monitor;
+        for (side, was, now) in [
+            (&mut m.padding.top, padding.top, settings.padding.top),
+            (&mut m.padding.right, padding.right, settings.padding.right),
+            (&mut m.padding.bottom, padding.bottom, settings.padding.bottom),
+            (&mut m.padding.left, padding.left, settings.padding.left),
+        ] {
+            if was != now {
+                *side = now;
+            }
+        }
+        if gap != settings.window_gap {
+            m.window_gap = settings.window_gap;
+            m.desktops.iter_mut().for_each(|d| d.window_gap = settings.window_gap);
+        }
+        if border != settings.border_width {
+            m.border_width = settings.border_width;
+            m.desktops.iter_mut().for_each(|d| d.border_width = settings.border_width);
+        }
+    }
+}
+
+/// Takes the monitor at `index` out of the list because its screen is turned
+/// off (`bspc output NAME --off`), and returns it with its desktops, empty, for
+/// [`return_monitor`]. The windows of its Nth desktop go to the Nth desktop of
+/// the monitor at `to` (the last one if it has fewer), sticky ones to the
+/// desktop shown there. If the monitor had the focus, its focused window keeps
+/// it, on the desktop it went to.
+///
+/// `None`, with the monitor still in the list, when there is nowhere to put
+/// its windows.
+///
+/// Not in bspwm, which keeps the monitor of a disabled output, windows and all.
+pub fn withdraw_monitor<A: Adapter>(ctx: &mut ExecCtx<A>, index: usize, to: usize, events: &mut Vec<Event>) -> Option<WithdrawnMonitor> {
+    if index == to || index >= ctx.wm.monitors.len() {
+        return None;
+    }
+    let last = ctx.wm.monitors.get(to)?.desktops.len().checked_sub(1)?;
+    let on = |monitor: usize, desktop: usize| Coordinates { monitor, desktop, node: None };
+    let was_focused = ctx.wm.focused_monitor == Some(index);
+    let shown = ctx.wm.monitors[index].focused;
+    let target_shown = ctx.wm.monitors[to].focused.unwrap_or(0);
+    let held = shown.and_then(|d| {
+        let t = tree(ctx.wm, on(index, d));
+        t.focus.and_then(|f| t.node(f).client.as_ref().map(|c| c.window))
+    });
+    if let Some(from) = shown {
+        move_sticky_subtrees(ctx, on(index, from), on(to, target_shown), events);
+    }
+    for desktop in 0..ctx.wm.monitors[index].desktops.len() {
+        let src = on(index, desktop);
+        let Some(root) = tree(ctx.wm, src).root else { continue };
+        let dst = on(to, desktop.min(last));
+        let anchor = tree(ctx.wm, dst).focus;
+        let _ = transfer_node_unchecked(ctx, Coordinates { node: Some(root), ..src }, dst, anchor, false, events);
+    }
+    if ctx.wm.monitors[index].desktops.iter().any(|d| d.tree.root.is_some()) {
+        return None;
+    }
+    if was_focused {
+        let found = held.and_then(|w| (0..=last).find_map(|d| node_of_window(tree(ctx.wm, on(to, d)), w).map(|n| Coordinates { node: Some(n), ..on(to, d) })));
+        if !found.is_some_and(|c| focus_node(ctx, c, events)) {
+            focus_node(ctx, on(to, target_shown), events);
+        }
+    }
+    events.push(Event::MonitorRemove { id: monitor_wire_id(ctx.wm, index) });
+    let mut monitor = ctx.wm.remove_monitor(index);
+    arrange_all(ctx);
+    monitor.struts = bsp_core::geometry::Padding::default();
+    let settings = &ctx.wm.settings;
+    Some(WithdrawnMonitor { monitor, defaults: (settings.padding, settings.window_gap, settings.border_width) })
+}
+
+/// Puts a monitor [`withdraw_monitor`] took out back into the list, with its
+/// desktops, at `rect`. Its ids are new ones if they were given to others
+/// meanwhile. Returns its index.
+pub fn return_monitor<A: Adapter>(ctx: &mut ExecCtx<A>, mut withdrawn: WithdrawnMonitor, rect: bsp_core::geometry::Rect, events: &mut Vec<Event>) -> usize {
+    withdrawn.catch_up(&ctx.wm.settings);
+    let mut monitor = withdrawn.monitor;
+    if ctx.wm.monitors.iter().any(|m| m.id == monitor.id) {
+        monitor.id = ctx.wm.next_monitor_id();
+    }
+    let taken = |id: DesktopId| ctx.wm.monitors.iter().any(|m| m.desktops.iter().any(|d| d.id == id));
+    if monitor.desktops.iter().any(|d| taken(d.id)) {
+        let own = monitor.desktops.iter().map(|d| d.id.0 + 1).max().unwrap_or(0);
+        let first = ctx.wm.next_desktop_id().0.max(own);
+        for (d, id) in monitor.desktops.iter_mut().zip(first..) {
+            d.id = DesktopId(id);
+        }
+    }
+    monitor.rectangle = rect;
+    monitor.wired = true;
+    events.push(Event::MonitorAdd { id: monitor.id.0, name: monitor.name.clone(), geometry: rect });
+    for d in &monitor.desktops {
+        events.push(Event::DesktopAdd { monitor: monitor.id.0, desktop: d.id.0, name: d.name.clone() });
+    }
+    let index = ctx.wm.add_monitor(monitor);
+    arrange_all(ctx);
+    index
+}
+
+/// The monitor the desktops or windows of the monitor `gone` go to: the last
+/// wired one in list order (bspwm's `last_wired`), or `None`. A virtual output,
+/// which nobody can see, only if there is no real one.
 pub fn merge_target(wm: &Wm, gone: usize) -> Option<usize> {
-    (0..wm.monitors.len()).rev().find(|&i| i != gone && wm.monitors[i].wired)
+    let last = |virtual_too: bool| (0..wm.monitors.len()).rev().find(|&i| i != gone && wm.monitors[i].wired && (virtual_too || !wm.monitors[i].virtual_output));
+    last(false).or_else(|| last(true))
 }
 
 /// The effective layout of every desktop, keyed by desktop id.
@@ -363,6 +486,16 @@ pub fn push_geometry_changes(wm: &mut Wm, registry: &NodeRegistry, events: &mut 
 }
 
 /// bspwm: `src/tree.c` `arrange()`, invoked via `crate::monitor::Monitor::arrange`.
+/// Lays out every desktop: after a change to all of them, or to how many
+/// monitors there are (`borderless_singleton` depends on it).
+fn arrange_all<A: Adapter>(ctx: &mut ExecCtx<A>) {
+    for monitor in 0..ctx.wm.monitors.len() {
+        for desktop in 0..ctx.wm.monitors[monitor].desktops.len() {
+            arrange(ctx, Coordinates { monitor, desktop, node: None });
+        }
+    }
+}
+
 fn arrange<A: Adapter>(ctx: &mut ExecCtx<A>, c: Coordinates) {
     let settings = ctx.wm.settings.clone();
     ctx.wm.monitors[c.monitor].arrange(c.desktop, &settings);
@@ -3435,18 +3568,7 @@ fn set_setting<A: Adapter>(
         _ => return Reply::Fail(format!("config: Unknown setting: '{name}'.\n")),
     }
 
-    for mi in 0..ctx.wm.monitors.len() {
-        for di in 0..ctx.wm.monitors[mi].desktops.len() {
-            arrange(
-                ctx,
-                Coordinates {
-                    monitor: mi,
-                    desktop: di,
-                    node: None,
-                },
-            );
-        }
-    }
+    arrange_all(ctx);
     Reply::Ok(String::new())
 }
 
@@ -4681,6 +4803,128 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e.kind() == EventKind::MonitorGeometry));
+    }
+
+    #[test]
+    fn a_monitor_turned_off_hands_its_windows_to_the_same_desktop_and_returns_empty() {
+        let (mut wm, mut registry, mut adapter) = fixture();
+        run(&mut wm, &mut registry, &mut adapter, "monitor eDP-1 -d a b c");
+        run(&mut wm, &mut registry, &mut adapter, "monitor HDMI-A-1 -d x y");
+        // Window 1 stays on `a`, window 2 goes to `c`, past HDMI's last desktop.
+        let other = registry.id_of(wm.monitors[0].desktops[0].id, node_of_window(&wm.monitors[0].desktops[0].tree, WindowId(2)).unwrap()).unwrap();
+        run(&mut wm, &mut registry, &mut adapter, &format!("node 0x{other:08X} -d c"));
+        wm.monitors[0].window_gap = 33;
+        let ids: Vec<_> = wm.monitors[0].desktops.iter().map(|d| d.id).collect();
+        assert_eq!(wm.focused_monitor, Some(0));
+
+        let mut events = Vec::new();
+        let gone = {
+            let mut ctx = ExecCtx { wm: &mut wm, registry: &mut registry, adapter: &mut adapter };
+            assert!(withdraw_monitor(&mut ctx, 0, 0, &mut events).is_none());
+            withdraw_monitor(&mut ctx, 0, 1, &mut events).expect("there is another monitor")
+        };
+        assert_eq!(wm.monitors.len(), 1);
+        assert!(gone.monitor.desktops.iter().all(|d| d.tree.root.is_none()));
+        let hdmi = &wm.monitors[0];
+        assert!(node_of_window(&hdmi.desktops[0].tree, WindowId(1)).is_some());
+        assert!(node_of_window(&hdmi.desktops[1].tree, WindowId(2)).is_some());
+        // The focused window keeps the focus where it went.
+        assert_eq!((wm.focused_monitor, hdmi.focused), (Some(0), Some(0)));
+        assert_eq!(hdmi.desktops[0].tree.focus, node_of_window(&hdmi.desktops[0].tree, WindowId(1)));
+        assert!(events.iter().any(|e| matches!(e, Event::MonitorRemove { .. })));
+
+        events.clear();
+        let rect = Rect::new(0, 0, 640, 480);
+        let index = {
+            let mut ctx = ExecCtx { wm: &mut wm, registry: &mut registry, adapter: &mut adapter };
+            return_monitor(&mut ctx, gone, rect, &mut events)
+        };
+        // Back in its place on the left, as it was, without taking the focus.
+        assert_eq!((index, wm.monitors.len(), wm.focused_monitor), (0, 2, Some(1)));
+        assert_eq!((wm.monitors[0].rectangle, wm.monitors[0].window_gap), (rect, 33));
+        assert_eq!(wm.monitors[0].desktops.iter().map(|d| d.id).collect::<Vec<_>>(), ids);
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::DesktopAdd { .. })).count(), 3);
+    }
+
+    #[test]
+    fn a_returning_monitor_takes_new_ids_and_the_settings_changed_meanwhile() {
+        let (mut wm, mut registry, mut adapter) = fixture();
+        // The highest ids are the ones given out again while it is away.
+        let mut events = Vec::new();
+        let gone = {
+            let mut ctx = ExecCtx { wm: &mut wm, registry: &mut registry, adapter: &mut adapter };
+            withdraw_monitor(&mut ctx, 1, 0, &mut events).expect("there is another monitor")
+        };
+        run(&mut wm, &mut registry, &mut adapter, "wm -a other 640x480+2000+0");
+        run(&mut wm, &mut registry, &mut adapter, "config window_gap 21");
+        run(&mut wm, &mut registry, &mut adapter, "config border_width 7");
+        run(&mut wm, &mut registry, &mut adapter, "config left_padding 9");
+        let index = {
+            let mut ctx = ExecCtx { wm: &mut wm, registry: &mut registry, adapter: &mut adapter };
+            return_monitor(&mut ctx, gone, Rect::new(800, 0, 800, 600), &mut events)
+        };
+        let unique = |mut ids: Vec<u32>| {
+            let all = ids.len();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.len() == all
+        };
+        assert!(unique(wm.monitors.iter().map(|m| m.id.0).collect()));
+        assert!(unique(wm.monitors.iter().flat_map(|m| m.desktops.iter().map(|d| d.id.0)).collect()));
+        let m = &wm.monitors[index];
+        assert_eq!(m.name, "HDMI-A-1");
+        assert_eq!((m.window_gap, m.border_width, m.padding.left, m.padding.top), (21, 7, 9, 0));
+        assert_eq!((m.desktops[0].window_gap, m.desktops[0].border_width), (21, 7));
+    }
+
+    #[test]
+    fn windows_go_to_a_real_screen_before_a_virtual_one() {
+        let (mut wm, _, _) = fixture();
+        let settings = Settings::default();
+        let mut virtual_one = Monitor::new(MonitorId(9), Some("HEADLESS-1"), Rect::new(1600, 0, 800, 600), &settings);
+        virtual_one.virtual_output = true;
+        wm.add_monitor(virtual_one);
+        assert_eq!(merge_target(&wm, 0), Some(1));
+        assert_eq!(merge_target(&wm, 1), Some(0));
+        wm.monitors[0].wired = false;
+        assert_eq!(merge_target(&wm, 1), Some(2));
+    }
+
+    #[test]
+    fn a_lone_window_has_no_border_only_while_the_other_monitor_is_off() {
+        let (mut wm, mut registry, mut adapter) = fixture();
+        let window = wm.monitors[0].desktops[0].tree.focus.unwrap();
+        let other = node_of_window(&wm.monitors[0].desktops[0].tree, WindowId(2)).unwrap();
+        wm.monitors[0].desktops[0].tree.remove_node(&Settings::default(), other);
+        run(&mut wm, &mut registry, &mut adapter, "config borderless_singleton true");
+        let drawn = |wm: &Wm| {
+            let m = wm.monitors.iter().find(|m| m.name == "eDP-1").unwrap();
+            m.desktops[0].tree.node(window).client.as_ref().unwrap().shown_border_width
+        };
+        let border = wm.settings.border_width;
+        assert_eq!((border > 0, drawn(&wm)), (true, border));
+        let mut events = Vec::new();
+        let mut ctx = ExecCtx { wm: &mut wm, registry: &mut registry, adapter: &mut adapter };
+        let gone = withdraw_monitor(&mut ctx, 1, 0, &mut events).expect("there is another monitor");
+        assert_eq!(drawn(ctx.wm), 0);
+        return_monitor(&mut ctx, gone, Rect::new(800, 0, 800, 600), &mut events);
+        assert_eq!(drawn(ctx.wm), border);
+    }
+
+    #[test]
+    fn a_sticky_window_of_a_monitor_turned_off_goes_to_the_shown_desktop() {
+        let (mut wm, mut registry, mut adapter) = fixture();
+        run(&mut wm, &mut registry, &mut adapter, "monitor HDMI-A-1 -d x y");
+        run(&mut wm, &mut registry, &mut adapter, "desktop y -f");
+        run(&mut wm, &mut registry, &mut adapter, "monitor eDP-1 -f");
+        run(&mut wm, &mut registry, &mut adapter, "node -g sticky=on");
+        let mut events = Vec::new();
+        let mut ctx = ExecCtx { wm: &mut wm, registry: &mut registry, adapter: &mut adapter };
+        withdraw_monitor(&mut ctx, 0, 1, &mut events).expect("there is another monitor");
+        let hdmi = &wm.monitors[0];
+        assert!(node_of_window(&hdmi.desktops[1].tree, WindowId(1)).is_some(), "sticky: where it is seen");
+        assert!(node_of_window(&hdmi.desktops[0].tree, WindowId(2)).is_some());
+        assert_eq!(hdmi.focused, Some(1));
     }
 
     #[test]

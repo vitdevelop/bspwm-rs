@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Getting started
+    url: https://github.com/vitdevelop/bspwm-rs/blob/master/docs/getting-started.md
+    about: Installing, the first keys, and what to do if something goes wrong
+  - name: Coming from bspwm
+    url: https://github.com/vitdevelop/bspwm-rs/blob/master/docs/migrating.md
+    about: What is different from bspwm and sxhkd, and why

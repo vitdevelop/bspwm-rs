@@ -2,51 +2,68 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # A fixed version: a new Rust release brings new clippy warnings, and those
+  # must not fail a change that has nothing to do with them.
+  RUST: "1.101.0"
 
 jobs:
-  fmt:
-    name: cargo fmt
-    runs-on: ubuntu-latest
+  # The compositor has two backends that cannot be built together: `nested`
+  # (a window, for development; the default) and `real` (what is packaged).
+  check:
+    name: ${{ matrix.step }} (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [clippy, test]
+        backend: [nested, real]
+        include:
+          - backend: nested
+            args: --workspace
+          - backend: real
+            args: -p bsp-compositor --no-default-features --features real
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all --check
-
-  clippy:
-    name: cargo clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-
-  test:
-    name: cargo test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
+      - uses: actions/checkout@v7
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libinput-dev libxkbcommon-dev libseat-dev libudev-dev libdrm-dev libgbm-dev libpixman-1-dev libwayland-dev
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --component clippy
+          rustup default "$RUST"
+      - if: matrix.step == 'clippy'
+        run: cargo clippy --locked ${{ matrix.args }} --all-targets -- -D warnings
+      - if: matrix.step == 'test'
+        run: cargo test --locked ${{ matrix.args }}
 
   # docs/design.md hard rule 1: bsp-core never depends on smithay,
   # wayland-server or calloop.
   bsp-core-dependency-check:
     name: bsp-core has no Wayland dependency
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
       - run: |
-          if cargo tree -p bsp-core | grep -iE "smithay|wayland-server|calloop"; then
+          tree=$(cargo tree --locked -p bsp-core)
+          if echo "$tree" | grep -iE "smithay|wayland-server|calloop"; then
             echo "::error::bsp-core must never depend on smithay, wayland-server or calloop (docs/design.md hard rule 1)"
             exit 1
           fi
+
+  scripts:
+    name: shell scripts and manual pages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          for f in packaging/install.sh packaging/release/*.sh contrib/session/install.sh contrib/session/bspwm-rs-session contrib/session/bspwmrc; do sh -n "$f"; done
+          shellcheck -s sh -S warning packaging/install.sh packaging/release/*.sh contrib/session/install.sh contrib/session/bspwm-rs-session

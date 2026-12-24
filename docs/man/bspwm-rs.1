@@ -1,14 +1,25 @@
 .\" bspwm-rs(1): the compositor.
 .\" Hand-written man(7).
-.TH BSPWM\-RS 1 2026-12-20 "bspwm-rs 0.1.0" "bspwm-rs Manual"
+.TH BSPWM\-RS 1 2026-12-24 "bspwm-rs 0.1.0" "bspwm-rs Manual"
 .SH NAME
 bspwm\-rs \- a Wayland compositor that behaves like bspwm
 .SH SYNOPSIS
 .B bspwm\-rs
 .SH DESCRIPTION
 .B bspwm\-rs
-is a tiling Wayland compositor.
-It reimplements bspwm 0.9.12: windows are the leaves of a binary tree, one tree per desktop.
+is a desktop that arranges windows for you: they share the screen side by side instead of lying on top of each other.
+Technically, it is a tiling Wayland compositor that reimplements bspwm 0.9.12: windows are the leaves of a binary tree, one tree per desktop.
+.PP
+New here?
+.I /usr/share/doc/bspwm\-rs/docs/getting\-started.md
+is a step-by-step guide, and
+.I configuration.md
+next to it has settings to copy.
+This page is the reference for the program itself.
+Commands and settings are in
+.BR bspc\-rs (1),
+hotkeys and touchpad gestures in
+.BR bspwm\-rs\-sxhkdrc (5).
 .PP
 It is controlled through a socket with
 .BR bspc\-rs (1)
@@ -27,13 +38,36 @@ is needed.
 .PP
 .B bspwm\-rs
 takes no command-line options.
-Arguments are ignored.
+Arguments are ignored: even
+.B \-\-help
+or
+.B \-\-version
+starts the compositor.
+.PP
+Normally you don't run
+.B bspwm\-rs
+directly but choose it on the login screen, or run
+.B bspwm\-rs\-session
+on a text console (see SESSION).
+The launcher also makes the command
+.B bspc
+available, which
+.I bspwmrc
+needs.
 .SH BACKENDS
 The backend is chosen when the program is built.
+A plain
+.B cargo build
+makes the nested one.
+To build the real one:
+.PP
+.EX
+cargo build \-\-release \-p bsp\-compositor \-p bspc\-rs \-\-no\-default\-features \-\-features real
+.EE
 .TP
 .B real
 DRM/KMS on a text console, through libseat (seatd or logind).
-This is the backend for daily use and the one the Arch package builds.
+This is the backend for daily use and the one the packages build.
 Outputs are DRM connectors; their names
 .RB ( eDP\-1 ,
 .BR HDMI\-A\-1 ,
@@ -93,10 +127,10 @@ A missing
 is not an error.
 .PP
 .I sxhkdrc
-is read once at start.
-A missing
-.I sxhkdrc
-leaves no hotkeys; there are no built-in defaults apart from the keys below.
+is read once at start, and after it the optional second file
+.IR $XDG_CONFIG_HOME/bspwm\-rs/sxhkdrc ,
+whose hotkeys are added.
+Without either file there are no hotkeys apart from the keys below.
 .SH KEYS
 These keys work whatever
 .I sxhkdrc
@@ -104,6 +138,7 @@ says, also while a client inhibits shortcuts or the screen is locked.
 .TP
 .B Ctrl+Alt+Shift+Escape
 Quit.
+With a keyboard option that moves Alt (altwin:swap_alt_win), press the key that acts as Alt.
 .TP
 .BR Ctrl+Alt+F1 " ... " F12
 Switch to that virtual terminal (real backend only).
@@ -112,13 +147,26 @@ Switch to that virtual terminal (real backend only).
 .B bspc wm \-r
 Runs
 .I bspwmrc
-again and re-reads
-.IR sxhkdrc .
-Windows, desktops and settings are kept.
+again and re-reads both hotkey files.
+Windows, desktops, settings and rules are kept, so a changed or added line takes effect at once, but a setting or rule whose line you removed stays until the session ends.
+Rules are added again each time; to start from an empty list, put
+.B bspc rule \-r \(aq*:*:*\(aq
+before the first
+.B bspc rule \-a
+in
+.IR bspwmrc .
+.IP
+The argument of
+.I bspwmrc
+is
+.B 0
+on a reload too, unlike in bspwm, so it does not tell a reload from a start.
+Start programs with
+.BR "bspc wm \-\-spawn" ,
+which does not start a second copy.
 .TP
 .B SIGUSR1
-Re-reads
-.IR sxhkdrc .
+Re-reads both hotkey files.
 .SH XWAYLAND
 X11 programs run through Xwayland, started on demand.
 At start the compositor claims an X display and sets
@@ -126,7 +174,7 @@ At start the compositor claims an X display and sets
 but
 .B Xwayland
 itself starts only when the first X11 client connects.
-It is stopped 30 seconds after the last X11 window closes, unless an X11 client owns the clipboard or the primary selection.
+It is stopped when, 30 seconds after the last X11 window closed, no X11 program is connected any more and none owns the clipboard or the primary selection.
 .PP
 For this the compositor starts
 .B Xwayland
@@ -140,68 +188,122 @@ The real
 is found on the rest of
 .BR PATH .
 Other children do not get that directory.
-Install
+Install Xwayland (the package is
+.B xwayland
+on most systems,
 .B xorg\-xwayland
-(Arch) to run X11 programs.
+on Arch,
+.B xorg\-x11\-server\-Xwayland
+on Fedora) to run X11 programs.
 .PP
-X11 windows keep their WM_CLASS for rules and their X ids for
-.BR bspc .
+X11 windows keep their WM_CLASS for rules.
+Their ids in
+.B bspc
+are bspwm\-rs's own, not X window ids.
 Override-redirect windows, menus, tooltips, docks and notifications stay outside the tree.
 A panel's _NET_WM_STRUT_PARTIAL adds to the monitor padding unless
 .I ignore_ewmh_struts
 is set.
+It is read when the panel appears; later changes are not seen.
 .SH SESSION
 .B contrib/session/
-in the source tree holds a session setup:
+in the source tree holds a session setup, which the packages and
+.B packaging/install.sh
+install:
 .TP
 .B bspwm\-rs\-session
-A launcher for a text console or a display manager.
+Starts the session, from a login screen or by hand from a text console.
 It refuses to start inside a graphical session.
-It links
+.IP
+It makes
 .B bspc\-rs
-as
+available as
 .B bspc
-in
+(a link in
 .IR $XDG_RUNTIME_DIR/bspwm\-rs\-bin ,
-reads
-.I $XDG_CONFIG_HOME/bspwm\-rs/session.env
-if it exists, exports
-.B XKB_DEFAULT_LAYOUT=us,ru
+which it puts first on
+.BR PATH ),
+adds
+.I \(ti/.local/bin
+to
+.BR PATH ,
+and sets
+.BR XDG_CURRENT_DESKTOP=bspwm\-rs ,
+.BR XDG_SESSION_TYPE=wayland ,
+.B MOZ_ENABLE_WAYLAND=1
 and
-.B XKB_DEFAULT_OPTIONS=grp:ralt_rshift_toggle,caps:escape,altwin:swap_alt_win
-unless they are set (even to an empty value),
-and seeds a first
+.BR _JAVA_AWT_WM_NONREPARENTING=1 .
+.IP
+If there is no
 .I bspwmrc
-with
+and
 .B bspwm\-rs\-setup
-when there is none.
-From a terminal it logs to
-.IR $XDG_STATE_HOME/bspwm\-rs.log ;
-a second session logs to
+is installed, it runs that first.
+.IP
+Where the login did not provide them, as on a system without systemd or elogind,
+it makes a private
+.B XDG_RUNTIME_DIR
+.RI ( /tmp/bspwm\-rs\- UID )
+and starts a D\-Bus session with
+.BR dbus\-run\-session .
+.IP
+From a console, and on a system without systemd, it logs to
+.I $XDG_STATE_HOME/bspwm\-rs.log
+.RI ( \(ti/.local/state/bspwm\-rs.log
+when the variable is unset).
+Each start overwrites the log, so copy it first if you want to keep it.
+A second session at the same time logs to
 .IR bspwm\-rs\-vt N .log .
 .TP
 .B bspwm\-rs.desktop
-A session entry for display managers, which logs to the journal
-.RB ( "journalctl \-t bspwm\-rs" ).
+The entry for login screens, in
+.IR /usr/share/wayland\-sessions .
+With systemd its log goes to the journal: read it with
+.BR "journalctl \-t bspwm\-rs" .
 .TP
-.B bspwmrc
-An example configuration.
-.PP
-The Arch package installs the launcher as
-.BR bspwm\-rs\-session ,
-the session entry as
-.IR /usr/share/wayland\-sessions/bspwm\-rs.desktop ,
-the example configuration under
-.IR /usr/share/bspwm\-rs/session/ ,
+.B bspwm\-rs\-setup
+Copies the default
+.I bspwmrc
 and
-.BR bspwm\-rs\-setup ,
-which copies it into
-.I $XDG_CONFIG_HOME
-without overwriting anything.
+.I sxhkdrc
+(starter hotkeys) from
+.I /usr/share/bspwm\-rs/session
+into
+.IR $XDG_CONFIG_HOME .
+It keeps files that exist.
+.B bspwm\-rs\-setup \-\-force
+replaces them, and keeps a copy of each file it changes with
+.I .bak
+at the end of the name.
+In a source tree this is
+.BR contrib/session/install.sh ,
+which also puts the launcher into
+.IR \(ti/.local/bin ;
+.B \-\-force
+replaces that one without keeping a copy.
+.SS Keyboard layout
+The keyboard is a plain US one until you choose another.
+The launcher reads
+.IR $XDG_CONFIG_HOME/bspwm\-rs/session.env ,
+if it exists, for example:
+.PP
+.EX
+XKB_DEFAULT_LAYOUT=us,de
+XKB_DEFAULT_OPTIONS=grp:alt_shift_toggle
+.EE
+.PP
+It takes effect at the next login.
+The file is a piece of shell script.
+The
+.B XKB_DEFAULT_
+variables are passed on as they are; write
+.B export
+before any other, as in
+.BR "export XCURSOR_SIZE=32" .
 .SH PROTOCOLS
 Besides the core and xdg-shell protocols, the compositor offers:
 .IP \(bu 2
-wlr-layer-shell (panels such as waybar), wlr-foreign-toplevel-management, ext-foreign-toplevel-list and ext-workspace;
+wlr-layer-shell (bars, launchers, wallpapers), wlr-foreign-toplevel-management, ext-foreign-toplevel-list and ext-workspace;
 .IP \(bu 2
 wlr-output-management (kanshi, wlr-randr), wlr-output-power-management, wlr-gamma-control;
 .IP \(bu 2
@@ -226,8 +328,7 @@ security-context: sandboxed clients (Flatpak) are refused layer-shell, every cap
 Quit.
 .TP
 .B SIGUSR1
-Re-read
-.IR sxhkdrc .
+Re-read both hotkey files.
 .PP
 Children (from
 .IR bspwmrc ,
@@ -263,8 +364,7 @@ Holds the sockets and the Xwayland link directory
 .BR XDG_CONFIG_HOME ", " HOME
 Locate
 .I bspwmrc
-and
-.IR sxhkdrc .
+and the hotkey files.
 .TP
 .BR XKB_DEFAULT_RULES ", " XKB_DEFAULT_MODEL ", " XKB_DEFAULT_LAYOUT ", " XKB_DEFAULT_VARIANT ", " XKB_DEFAULT_OPTIONS
 The initial keymap.
@@ -275,7 +375,7 @@ etc. change it later.
 Cursor theme and size.
 Defaults
 .B default
-and 24.
+(Adwaita if there is no such theme) and 24.
 .TP
 .B PATH
 Searched for the real
@@ -317,12 +417,28 @@ Hotkeys, falling back to
 See
 .BR bspwm\-rs\-sxhkdrc (5).
 .TP
+.I $XDG_CONFIG_HOME/bspwm\-rs/sxhkdrc
+Optional second hotkey file, for hotkeys of this computer only.
+.TP
+.I $XDG_CONFIG_HOME/bspwm\-rs/session.env
+Optional keyboard layout and environment, read by
+.BR bspwm\-rs\-session .
+.TP
+.I /usr/share/bspwm\-rs/session/
+The default
+.I bspwmrc
+and
+.IR sxhkdrc .
+.TP
 .I $XDG_RUNTIME_DIR/bspwm\-rs\-socket
 Control socket.
+A second instance uses
+.IR bspwm\-rs\- $WAYLAND_DISPLAY \-socket .
 .TP
 .I $XDG_STATE_HOME/bspwm\-rs.log
 Log written by
-.BR bspwm\-rs\-session .
+.B bspwm\-rs\-session
+on a text console.
 .SH EXIT STATUS
 The status given to
 .BR "bspc quit" ,
@@ -331,6 +447,7 @@ The emergency key and the quit signals exit with 0.
 A start-up failure (no seat, no GPU, no Wayland socket, a control socket that cannot be bound) is logged and exits with 1, as
 .BR bspwm (1)
 does.
+After a crash the process is ended by SIGABRT (134 in a shell), and the log has the reason.
 .SH EXAMPLES
 Start from a text console:
 .PP
@@ -338,10 +455,10 @@ Start from a text console:
 bspwm\-rs\-session
 .EE
 .PP
-Start by hand with debug logs for the IPC crate:
+Start with a more detailed log, for a bug report:
 .PP
 .EX
-BSPWM_LOG=info,bsp_ipc=debug bspwm\-rs >bspwm\-rs.log 2>&1
+BSPWM_LOG=debug bspwm\-rs\-session
 .EE
 .PP
 Reload hotkeys after editing
@@ -362,7 +479,7 @@ bspc config window_gap 8
 bspc config focus_follows_pointer true
 bspc input keyboard \-r 40 250
 bspc input touchpad \-\-tap on \-\-natural\-scroll on \-\-accel 0.3
-bspc wm \-\-spawn waybar
+bspc wm \-\-spawn dunst
 .EE
 .PP
 A gesture in

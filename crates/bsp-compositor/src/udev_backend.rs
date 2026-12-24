@@ -99,6 +99,18 @@ pub struct DrmData {
     /// `wp_drm_lease_v1`: non-desktop connectors (VR headsets) offered for lease
     /// (`crate::drm_lease`).
     pub(crate) leases: crate::drm_lease::Leases,
+    /// The connectors of outputs that are turned off (`bspc output --off`), by
+    /// output name.
+    off: HashMap<String, OffConnector>,
+}
+
+/// A connected connector nothing is shown on because its output is turned off.
+#[derive(Debug, Clone, Copy)]
+struct OffConnector {
+    node: DrmNode,
+    connector: connector::Handle,
+    /// The CRTC the scanner reserved for it.
+    crtc: crtc::Handle,
 }
 
 /// Where a capture is rendered to.
@@ -367,6 +379,48 @@ impl Backend for DrmData {
             // The screen lost its image; repaint from scratch.
             surface.drm_output.reset_buffers();
             surface.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn disable_output(state: &mut State<Self>, output: &Output) -> Result<(), String> {
+        if !state.backend_data.session.is_active() {
+            return Err("output: another session has the screens at the moment.\n".to_string());
+        }
+        let id = *output.user_data().get::<UdevOutputId>().ok_or_else(|| "output: not a hardware output.\n".to_string())?;
+        let surface = state
+            .backend_data
+            .backends
+            .get_mut(&id.device_id)
+            .and_then(|device| device.surfaces.remove(&id.crtc))
+            .ok_or_else(|| "output: it is not active.\n".to_string())?;
+        let off = OffConnector { node: id.device_id, connector: surface.connector, crtc: id.crtc };
+        state.backend_data.off.insert(output.name(), off);
+        // Dropping the DRM surface disables its CRTC and connector: the screen
+        // loses its signal and goes to standby.
+        drop(surface);
+        Ok(())
+    }
+
+    fn enable_output(state: &mut State<Self>, name: &str) -> Result<(), String> {
+        use smithay::reexports::drm::control::Device as ControlDevice;
+        if !state.backend_data.session.is_active() {
+            return Err("output: another session has the screens at the moment.\n".to_string());
+        }
+        let off = *state.backend_data.off.get(name).ok_or_else(|| format!("output: '{name}' has no connector.\n"))?;
+        let device = state.backend_data.backends.get(&off.node).ok_or_else(|| format!("output: the GPU of '{name}' is gone.\n"))?;
+        let connector = device
+            .drm_output_manager
+            .device()
+            .get_connector(off.connector, false)
+            .map_err(|err| format!("output: cannot read the connector of '{name}': {err}.\n"))?;
+        // Unplugged, and the scan that tells has not got to it yet.
+        if connector.state() != connector::State::Connected {
+            return Err(format!("output: '{name}' is not plugged in.\n"));
+        }
+        state.connector_connected(off.node, connector, off.crtc);
+        if state.space.outputs().any(|o| o.name() == name) {
+            state.backend_data.off.remove(name);
         }
         Ok(())
     }
@@ -1148,11 +1202,7 @@ impl State<DrmData> {
         // `docs/bsp-ipc.md` Hardware backend progress, is parsed but not wired to
         // real hardware), so newly connected outputs are placed
         // left-to-right in connect order, matching anvil's own default.
-        let x = self
-            .space
-            .outputs()
-            .fold(0, |acc, o| acc + self.space.output_geometry(o).map_or(0, |g| g.size.w));
-        let position = (x, 0).into();
+        let position = (crate::lifecycle::right_edge(&self.space), 0).into();
         output.set_preferred(wl_mode);
         output.change_current_state(Some(wl_mode), Some(Transform::Normal), None, Some(position));
         output.user_data().insert_if_missing(|| UdevOutputId { crtc, device_id: node });
@@ -1181,8 +1231,10 @@ impl State<DrmData> {
         let rect = Rect::new(position.x, position.y, wl_mode.size.w, wl_mode.size.h);
         // bspwm: an output that comes back shows its old (unwired) monitor again.
         let rewired = crate::lifecycle::rewire(&mut self.wm, &output_name);
+        // One that is turned on again gets the monitor it had.
+        let returning = if rewired.is_none() { crate::lifecycle::take_off_monitor(&mut self.off_monitors, &output_name) } else { None };
         let mut added = None;
-        if rewired.is_none() {
+        if rewired.is_none() && returning.is_none() {
             let settings = self.wm.settings.clone();
             let monitor_id = self.wm.next_monitor_id();
             let mut monitor = CoreMonitor::new(
@@ -1238,9 +1290,14 @@ impl State<DrmData> {
             transform: Default::default(),
             vrr_capable,
             vrr,
+            enabled: true,
+            identity: crate::hardware::OutputIdentity::of(&output),
         });
         if let Some(id) = rewired {
             crate::lifecycle::rewired(self, id, rect);
+        }
+        if let Some(monitor) = returning {
+            crate::ipc::with_ops(self, |ctx, events| bsp_ipc::exec::return_monitor(ctx, monitor, rect, events));
         }
         // bspwm: `add_monitor()` reports `monitor_add`.
         if let Some(event) = added {
@@ -1257,12 +1314,20 @@ impl State<DrmData> {
         if self.backend_data.leases.withdraw(node, connector.handle()) {
             return;
         }
+        // One that was turned off had none either. Plugged in again, it is on.
+        let off = self.backend_data.off.iter().find(|(_, off)| off.node == node && off.connector == connector.handle());
+        if let Some(name) = off.map(|(name, _)| name.clone()) {
+            tracing::info!(name, "connector of an output that was off disconnected");
+            self.forget_off_output(&name);
+            return;
+        }
         let Some(device) = self.backend_data.backends.get_mut(&node) else {
             return;
         };
-        let Some(_surface) = device.surfaces.remove(&crtc) else {
+        // Dropped here: its CRTC is free before another output is turned on.
+        if device.surfaces.remove(&crtc).is_none() {
             return;
-        };
+        }
         let output = self
             .space
             .outputs()
@@ -1274,7 +1339,46 @@ impl State<DrmData> {
             .cloned();
         if let Some(output) = output {
             tracing::info!(name = output.name(), "connector disconnected");
+            self.turn_on_if_none_is(&[output.name()]);
             crate::lifecycle::output_removed(self, &output, false);
+        }
+    }
+
+    /// The output `name`, which is turned off, is unplugged.
+    fn forget_off_output(&mut self, name: &str) {
+        self.backend_data.off.remove(name);
+        self.adapter.hw.outputs.retain(|o| o.name != name);
+        if self.wm.settings.remove_unplugged_monitors {
+            self.off_monitors.retain(|m| m.name() != name);
+        }
+        self.request_sync();
+    }
+
+    /// If no screen is on without the ones `leaving` (just unplugged, and about to
+    /// be taken away), those that are turned off are turned on and get the windows,
+    /// or nobody could see how to do it: a laptop used with its own panel off,
+    /// taken from the desk. While another session has the screens nothing can be
+    /// turned on; the resume does it.
+    fn turn_on_if_none_is(&mut self, leaving: &[String]) {
+        let lit = |state: &Self| state.space.outputs().any(|o| !crate::headless::is_headless(o) && !leaving.contains(&o.name()));
+        if !self.running || !self.backend_data.session.is_active() || lit(self) {
+            return;
+        }
+        let names: Vec<String> = self.backend_data.off.keys().cloned().collect();
+        if names.is_empty() {
+            return;
+        }
+        tracing::info!(?names, "no screen is on any more; turning on the ones that were off");
+        for name in &names {
+            if let Err(err) = self.adapter.hw.set_output(name, &bsp_ipc::command::OutputAction::SetEnabled(true)) {
+                tracing::warn!(name, "cannot turn the output on: {}", err.trim());
+            }
+        }
+        if let Err(err) = crate::ipc::apply_hardware_now(self) {
+            tracing::warn!("not every output could be turned on: {}", err.trim());
+        }
+        if lit(self) {
+            crate::lifecycle::rescue(self, leaving);
         }
     }
 
@@ -1295,6 +1399,7 @@ impl State<DrmData> {
                 crate::explicit_sync::withdraw(self, syncobj);
             }
         }
+        let mut leaving = Vec::new();
         for (crtc, _surface) in device.surfaces {
             let output = self
                 .space
@@ -1305,13 +1410,20 @@ impl State<DrmData> {
                         .is_some_and(|id| *id == UdevOutputId { device_id: node, crtc })
                 })
                 .cloned();
-            if let Some(output) = output {
-                crate::lifecycle::output_removed(self, &output, false);
-            }
+            leaving.extend(output);
         }
         self.handle.remove(device.registration_token);
         if let Some(render_node) = device.render_node {
             self.backend_data.gpus.as_mut().remove_node(&render_node);
+        }
+        let off: Vec<String> = self.backend_data.off.iter().filter(|(_, off)| off.node == node).map(|(name, _)| name.clone()).collect();
+        for name in off {
+            self.forget_off_output(&name);
+        }
+        let names: Vec<String> = leaving.iter().map(|o| o.name()).collect();
+        self.turn_on_if_none_is(&names);
+        for output in &leaving {
+            crate::lifecycle::output_removed(self, output, false);
         }
     }
 
@@ -1909,6 +2021,7 @@ pub fn run() -> Result<(), crate::StartupFailed> {
         vrr_wanted: Default::default(),
         syncobj: None,
         leases: Default::default(),
+        off: HashMap::new(),
     };
 
     let hotkeys = crate::hotkeys::init();
@@ -2051,9 +2164,12 @@ pub fn run() -> Result<(), crate::StartupFailed> {
                 tracing::warn!("failed to resume libinput: input devices stay closed");
             }
             for (node, device) in &mut state.backend_data.backends {
+                // The other session may have lit a screen that is turned off here:
+                // start from all connectors disabled then, at the cost of a modeset.
+                let some_off = state.backend_data.off.values().any(|off| off.node == *node);
                 // The manager also resets each output's view of its planes, which
                 // `clear_outputs` changed behind its back before the switch.
-                if let Err(err) = device.drm_output_manager.lock().activate(false) {
+                if let Err(err) = device.drm_output_manager.lock().activate(some_off) {
                     tracing::warn!(%node, "failed to reactivate a DRM device: {err}");
                 }
             }
@@ -2132,6 +2248,8 @@ pub fn run() -> Result<(), crate::StartupFailed> {
             for node in nodes {
                 state.device_changed(node);
             }
+            // A GPU taken away while paused left this to do.
+            state.turn_on_if_none_is(&[]);
             // After the scan: a headset unplugged during the pause was withdrawn
             // by it and is not offered again; one plugged in was recorded.
             state.backend_data.leases.resume();

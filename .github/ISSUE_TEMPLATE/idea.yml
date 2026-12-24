@@ -1,0 +1,23 @@
+name: An idea, or something missing
+description: A feature, a setting, a system without a package, or a guide that could be clearer
+labels: [enhancement]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What would you like to do?
+      description: The goal helps more than the solution. "Keep my notes visible on every desktop", for example.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+      description: In bspwm, in another desktop, or not at all.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to help?
+      options:
+        - label: I could try a test version
+        - label: I could write the change

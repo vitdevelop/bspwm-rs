@@ -93,7 +93,6 @@ pub struct OutputManagement {
 }
 
 fn make_head<Bd: Backend + 'static>(
-    state: &State<Bd>,
     dh: &DisplayHandle,
     entry: &mut ManagerEntry,
     client: &Client,
@@ -105,22 +104,16 @@ fn make_head<Bd: Backend + 'static>(
     };
     entry.manager.head(&head);
     head.name(hw.name.clone());
-    let output = state.space.outputs().find(|o| o.name() == hw.name).cloned();
-    if let Some(output) = &output {
-        let props = output.physical_properties();
-        head.description(output.description());
-        if props.size.w > 0 && props.size.h > 0 {
-            head.physical_size(props.size.w, props.size.h);
-        }
-        if version >= 2 {
-            head.make(props.make.clone());
-            head.model(props.model.clone());
-        }
-    } else {
-        head.description(hw.name.clone());
+    let id = &hw.identity;
+    head.description(if id.description.is_empty() { hw.name.clone() } else { id.description.clone() });
+    if id.physical_size.0 > 0 && id.physical_size.1 > 0 {
+        head.physical_size(id.physical_size.0, id.physical_size.1);
+    }
+    if version >= 2 && !id.make.is_empty() {
+        head.make(id.make.clone());
+        head.model(id.model.clone());
     }
     let mut modes = Vec::new();
-    let mut current = None;
     for (i, mode) in hw.modes.iter().enumerate() {
         let Ok(mode_obj) = client.create_resource::<ZwlrOutputModeV1, ModeData, State<Bd>>(
             dh,
@@ -135,22 +128,28 @@ fn make_head<Bd: Backend + 'static>(
         if i == 0 {
             mode_obj.preferred();
         }
-        if *mode == hw.mode {
-            current = Some(mode_obj.clone());
-        }
         modes.push((*mode, mode_obj));
     }
-    head.enabled(1);
-    if let Some(current) = current {
-        head.current_mode(&current);
+    send_state(&head, &modes, hw);
+    entry.heads.insert(hw.name.clone(), HeadEntry { head, modes, last: hw.clone() });
+}
+
+/// Tells a client whether the head is on and, if so, everything about it: the
+/// protocol has no mode, position, transform or scale for a disabled head.
+fn send_state(head: &ZwlrOutputHeadV1, modes: &[(OutputMode, ZwlrOutputModeV1)], hw: &HwOutput) {
+    head.enabled(i32::from(hw.enabled));
+    if !hw.enabled {
+        return;
+    }
+    if let Some((_, current)) = modes.iter().find(|(mode, _)| *mode == hw.mode) {
+        head.current_mode(current);
     }
     head.position(hw.position.0, hw.position.1);
     head.transform(wl_transform_of(hw.transform));
     head.scale(hw.scale);
-    if version >= 4 {
+    if head.version() >= 4 {
         head.adaptive_sync(adaptive_sync_of(hw.vrr));
     }
-    entry.heads.insert(hw.name.clone(), HeadEntry { head, modes, last: hw.clone() });
 }
 
 fn adaptive_sync_of(vrr: bool) -> AdaptiveSyncState {
@@ -223,9 +222,16 @@ pub fn sync<Bd: Backend + 'static>(state: &mut State<Bd>) {
         for hw in &outputs {
             match entry.heads.get_mut(&hw.name) {
                 None => {
-                    make_head(state, &dh, entry, &client, hw);
+                    make_head::<Bd>(&dh, entry, &client, hw);
                     entry_changed = true;
                 }
+                Some(head) if head.last.enabled != hw.enabled => {
+                    send_state(&head.head, &head.modes, hw);
+                    entry_changed = true;
+                    head.last = hw.clone();
+                }
+                // Nothing to say about the settings of one that is off.
+                Some(head) if !hw.enabled => head.last = hw.clone(),
                 Some(head) => {
                     if head.last.mode != hw.mode {
                         if let Some((_, mode)) = head.modes.iter().find(|(m, _)| *m == hw.mode) {
@@ -282,7 +288,7 @@ impl<Bd: Backend + 'static> GlobalDispatch<ZwlrOutputManagerV1, (), State<Bd>> f
         tracing::debug!("an output-management client bound wlr-output-management");
         let mut entry = ManagerEntry { manager, heads: HashMap::new() };
         for hw in state.adapter.hw.outputs.clone() {
-            make_head(state, dh, &mut entry, client, &hw);
+            make_head::<Bd>(dh, &mut entry, client, &hw);
         }
         entry.manager.done(state.protocols.output_management.serial);
         state.protocols.output_management.managers.push(entry);
@@ -349,17 +355,20 @@ impl<Bd: Backend + 'static> Dispatch<ZwlrOutputModeV1, ModeData, State<Bd>> for 
 /// configuration cannot be honoured.
 fn evaluate<Bd: Backend + 'static>(state: &mut State<Bd>, config: &Config, apply: bool) -> Result<(), String> {
     let outputs = state.adapter.hw.outputs.clone();
-    // A real output cannot be switched off. Switching a virtual one off removes
-    // it (there is nothing to keep of it once it is off).
+    // Switching a virtual output off removes it (there is nothing to keep of it
+    // once it is off). A real one the client did not mention is a mistake (the
+    // protocol wants every head), not a wish to turn it off.
     let mut removals: Vec<(String, OutputAction)> = Vec::new();
     for hw in &outputs {
         let listed = config.heads.iter().find(|(name, _, _)| name == &hw.name);
         if !matches!(listed, Some((_, true, _))) {
             if hw.name.starts_with(crate::hardware::HEADLESS_PREFIX) {
                 removals.push((hw.name.clone(), OutputAction::Remove));
-                continue;
+            } else if listed.is_none() {
+                return Err(format!("output '{}' is missing from the configuration", hw.name));
+            } else {
+                removals.push((hw.name.clone(), OutputAction::SetEnabled(false)));
             }
-            return Err(format!("turning output '{}' off is not supported", hw.name));
         }
     }
     let mut actions: Vec<(String, OutputAction)> = Vec::new();
@@ -370,6 +379,10 @@ fn evaluate<Bd: Backend + 'static>(state: &mut State<Bd>, config: &Config, apply
         let Some(hw) = outputs.iter().find(|o| &o.name == name) else {
             return Err(format!("unknown output '{name}'"));
         };
+        // Before the ones to turn off, so that there is always one on.
+        if !hw.enabled {
+            actions.push((name.clone(), OutputAction::SetEnabled(true)));
+        }
         if let Some(transform) = change.transform {
             if transform != hw.transform {
                 actions.push((name.clone(), OutputAction::SetTransform(transform)));

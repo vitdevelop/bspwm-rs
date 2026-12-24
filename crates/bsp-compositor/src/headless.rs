@@ -100,8 +100,7 @@ pub fn create<Bd: Backend + 'static>(state: &mut State<Bd>, mode: Option<OutputM
         PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "bspwm-rs".into(), model: "Virtual".into(), serial_number: "Unknown".into() },
     );
     let global = output.create_global::<State<Bd>>(&state.display_handle);
-    let x = state.space.outputs().fold(0, |acc, o| acc + state.space.output_geometry(o).map_or(0, |g| g.size.w));
-    let position = (x, 0).into();
+    let position = (crate::lifecycle::right_edge(&state.space), 0).into();
     output.add_mode(wl_mode);
     output.set_preferred(wl_mode);
     output.change_current_state(Some(wl_mode), Some(Transform::Normal), Some(Scale::Integer(1)), Some(position));
@@ -126,6 +125,8 @@ pub fn create<Bd: Backend + 'static>(state: &mut State<Bd>, mode: Option<OutputM
         transform: Default::default(),
         vrr_capable: false,
         vrr: false,
+        enabled: true,
+        identity: crate::hardware::OutputIdentity::of(&output),
     });
     tracing::info!(name, ?requested, "virtual output created");
     start_frame_timer(state);
